@@ -1,12 +1,12 @@
 {
-  "source": "交易母版V8.2.1-Final.xlsx",
-  "generated_at": "2026-10-25 16:20:22",
-  "source_sha256": "871073328c3f8e0382ab31a4f29b160a6ba8a9840cb25092849a67f3a8fc2e8d",
+  "source": "量化交易执行版-20261201-B31.xlsx",
+  "generated_at": "2026-12-01 20:14:54",
+  "source_sha256": "89c6e62997fc5f1a1cf86c7cae119f960f82afb1d1d647997edb2d1081ae92bf",
   "b31_manual": {
     "label": "大盘指数站上20日线",
     "cell": "参数设置!B31",
-    "raw": "否",
-    "value": false
+    "raw": "是",
+    "value": true
   },
   "gate_b79": {
     "label": "未放行时允许新开/接回买入",
@@ -117,24 +117,6 @@
       "breakout": 35.03,
       "stop_ref": 32.2
     },
-    "002837": {
-      "name": "英维克",
-      "sector_label": "Ai算力、基础设施",
-      "sector_key": "ai_infra",
-      "resonance_flag": false,
-      "catalyst": true,
-      "breakout": 66.0,
-      "stop_ref": 60.2
-    },
-    "300499": {
-      "name": "高澜股份",
-      "sector_label": "Ai算力、基础设施",
-      "sector_key": "ai_infra",
-      "resonance_flag": false,
-      "catalyst": true,
-      "breakout": 39.8,
-      "stop_ref": 34.0
-    },
     "002185": {
       "name": "华天科技",
       "sector_label": "半导体",
@@ -179,6 +161,15 @@
       "catalyst": true,
       "breakout": 37.2,
       "stop_ref": 33.6
+    },
+    "601100": {
+      "name": "恒立液压",
+      "sector_label": "机器人",
+      "sector_key": "robotics",
+      "resonance_flag": false,
+      "catalyst": false,
+      "breakout": 96.0,
+      "stop_ref": 76.28
     }
   },
   "sectors": {
@@ -189,8 +180,8 @@
     },
     "机器人": {
       "sector_key": "robotics",
-      "resonance_score": 60.0,
-      "resonance_level": "强共振"
+      "resonance_score": 27.0,
+      "resonance_level": "弱共振"
     },
     "智能驾驶": {
       "sector_key": "ai_chip",
@@ -199,7 +190,7 @@
     },
     "信创(国产软件)": {
       "sector_key": "software",
-      "resonance_score": 2.0,
+      "resonance_score": 22.0,
       "resonance_level": "弱共振"
     },
     "国防军工": {
@@ -209,7 +200,7 @@
     },
     "锂电池": {
       "sector_key": "battery",
-      "resonance_score": 10.0,
+      "resonance_score": 18.0,
       "resonance_level": "弱共振"
     },
     "半导体": {
@@ -219,8 +210,8 @@
     },
     "液冷": {
       "sector_key": "liquid_cooling",
-      "resonance_score": 30.0,
-      "resonance_level": "中共振"
+      "resonance_score": 22.0,
+      "resonance_level": "弱共振"
     },
     "储能、光伏": {
       "sector_key": "energy_storage",

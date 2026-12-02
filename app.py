@@ -284,7 +284,7 @@ def check_system_health():
         # 3c. 母板映射：generated_at 早于母板 xlsx 的 mtime = 映射过期未重跑
         import json as _json
         _map_p = os.path.join(BASE, "config", "workbook_map.json")
-        _xlsx_p = os.path.expanduser("~/workspace/your_files/交易母版V8.2.1-Final.xlsx")
+        _xlsx_p = os.path.expanduser("~/workspace/your_files/量化交易执行版.xlsx")
         with open(_map_p, encoding="utf-8") as _f:
             _gen = str(_json.load(_f).get("generated_at") or "")
         if not _gen:

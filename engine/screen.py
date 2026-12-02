@@ -510,6 +510,12 @@ def score_symbol(symbol, meta, bars, asof, resonance_max, entries=None,
     plan_note = _plan_note(plan_trigger, plan_stop, plan_target)
 
     if not bars:
+        # 证据行与正常路径同序拼接：无行情数据 → 附加标注 → 交易计划
+        # （P0-X1：早退分支此前漏拼 evidence_note，断更标注静默丢失）
+        ev_parts = ["无行情数据"]
+        if evidence_note:
+            ev_parts.append(evidence_note)
+        ev_parts.append(plan_note)
         return {"symbol": symbol, "name": name, "sector_label": sector_label,
                 "sector_key": sector_key, "close": None, "last_date": None,
                 "tech": 0.0, "news": 0.0, "board": 0.0, "total": 0.0,
@@ -519,7 +525,7 @@ def score_symbol(symbol, meta, bars, asof, resonance_max, entries=None,
                 "factors": {"status": "待验证因子", "flags": [],
                             "points": 0.0},
                 "gates": gates + ["无行情数据"],
-                "evidence": "无行情数据；" + plan_note}
+                "evidence": "；".join(ev_parts)}
 
     dates = [b[0] for b in bars]
     closes = [b[4] for b in bars]

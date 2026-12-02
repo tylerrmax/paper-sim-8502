@@ -61,7 +61,7 @@ def default_xlsx_path():
     if env:
         return env
     return os.path.expanduser(
-        "~/workspace/your_files/交易母版V8.2.1-Final.xlsx")
+        "~/workspace/your_files/量化交易执行版.xlsx")
 
 
 def _degraded(problems, fields=None):

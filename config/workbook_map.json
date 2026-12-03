@@ -1,7 +1,7 @@
 {
-  "source": "量化交易执行版-20261201-B31.xlsx",
-  "generated_at": "2026-12-01 20:14:54",
-  "source_sha256": "89c6e62997fc5f1a1cf86c7cae119f960f82afb1d1d647997edb2d1081ae92bf",
+  "source": "量化交易执行版-滚动锚-20261203.xlsx",
+  "generated_at": "2026-12-03 05:27:52",
+  "source_sha256": "f9e25f6a8019c93ab7b0de5f77aeb185cc41946f8aac4d549cb338f16c385d0b",
   "b31_manual": {
     "label": "大盘指数站上20日线",
     "cell": "参数设置!B31",
@@ -117,6 +117,24 @@
       "breakout": 35.03,
       "stop_ref": 32.2
     },
+    "600410": {
+      "name": "华胜天成",
+      "sector_label": "Ai算力、基础设施",
+      "sector_key": "ai_infra",
+      "resonance_flag": false,
+      "catalyst": false,
+      "breakout": 26.18,
+      "stop_ref": 19.86
+    },
+    "000559": {
+      "name": "万向钱潮",
+      "sector_label": "机器人",
+      "sector_key": "robotics",
+      "resonance_flag": false,
+      "catalyst": false,
+      "breakout": 13.82,
+      "stop_ref": 9.22
+    },
     "002185": {
       "name": "华天科技",
       "sector_label": "半导体",
@@ -175,57 +193,57 @@
   "sectors": {
     "工业母机": {
       "sector_key": "machinery",
-      "resonance_score": 24.0,
-      "resonance_level": "弱共振"
+      "resonance_score": 39.0,
+      "resonance_level": "中共振"
     },
     "机器人": {
       "sector_key": "robotics",
-      "resonance_score": 27.0,
-      "resonance_level": "弱共振"
+      "resonance_score": 30.0,
+      "resonance_level": "中共振"
     },
     "智能驾驶": {
       "sector_key": "ai_chip",
-      "resonance_score": 12.0,
+      "resonance_score": 20.0,
       "resonance_level": "弱共振"
     },
     "信创(国产软件)": {
       "sector_key": "software",
-      "resonance_score": 22.0,
-      "resonance_level": "弱共振"
+      "resonance_score": 39.0,
+      "resonance_level": "中共振"
     },
     "国防军工": {
       "sector_key": "defense",
-      "resonance_score": 12.0,
-      "resonance_level": "弱共振"
+      "resonance_score": 39.0,
+      "resonance_level": "中共振"
     },
     "锂电池": {
       "sector_key": "battery",
-      "resonance_score": 18.0,
+      "resonance_score": 10.0,
       "resonance_level": "弱共振"
     },
     "半导体": {
       "sector_key": "semi",
-      "resonance_score": 12.0,
+      "resonance_score": 27.0,
       "resonance_level": "弱共振"
     },
     "液冷": {
       "sector_key": "liquid_cooling",
-      "resonance_score": 22.0,
-      "resonance_level": "弱共振"
+      "resonance_score": 55.0,
+      "resonance_level": "强共振"
     },
     "储能、光伏": {
       "sector_key": "energy_storage",
-      "resonance_score": 10.0,
+      "resonance_score": 18.0,
       "resonance_level": "弱共振"
     },
     "Ai算力、基础设施": {
       "sector_key": "ai_infra",
-      "resonance_score": 10.0,
+      "resonance_score": 25.0,
       "resonance_level": "弱共振"
     },
     "卫星通信（商业航天）": {
       "sector_key": "optical_comm",
-      "resonance_score": 12.0,
+      "resonance_score": 27.0,
       "resonance_level": "弱共振"
     }
   }

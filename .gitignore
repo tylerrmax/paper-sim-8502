@@ -33,3 +33,4 @@ build_info.json
 # Market-First 新系统独立库（与生产 sim.db 隔离，不进 git）
 market_first/*.db
 market_first/*.db-journal
+trial_runtime/

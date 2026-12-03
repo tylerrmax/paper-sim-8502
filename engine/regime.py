@@ -56,12 +56,16 @@ STATE_LABELS = {
 
 
 def default_xlsx_path():
-    """母板 xlsx 路径（与 build_workbook_map 默认源一致）。"""
-    env = os.environ.get("PAPER_SIM_XLSX")
-    if env:
-        return env
-    return os.path.expanduser(
-        "~/workspace/your_files/量化交易执行版.xlsx")
+    """母板 xlsx 路径：现行正式锚（engine.anchor 解析，与
+    build_workbook_map 默认源一致；2026-12-03 锚裁定后不再指向
+    your_files 符号链接归档文件）。解析不到锚时返回 None ——
+    env_from_map 对不存在路径不作过期判定（语义同既有「部署
+    环境可能只有 map」），字段与对账校验不受影响。"""
+    try:
+        from engine import anchor as _anchor
+    except ImportError:  # engine/ 目录直接在 sys.path 时
+        import anchor as _anchor  # noqa: F401
+    return _anchor.resolve_anchor_xlsx()
 
 
 def _degraded(problems, fields=None):

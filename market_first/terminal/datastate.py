@@ -292,10 +292,12 @@ def _pool_freshness_status(asset, label, p, data_date, th,
     STALE（真过期 / 期望交易日不可知无法核对）与 READY
     （含零事件空态的属实文案，J-FIX-12）。
 
-    ident/segment 为 F-2 身份贯穿的可选贯穿参数：仅工作
-    副本（pool_work）调用时由 assess_pool_work 传入，正式
-    池调用恒不传（恒 None），避免把工作副本的快照身份误
-    挂到正式池。segment 追加到 detail 尾部，ident 三字段
+    ident/segment 为 F-2 身份贯穿的可选贯穿参数：工作
+    副本（pool_work）调用时由 assess_pool_work 传入其
+    provenance 身份；正式池仅在「交付快照」分支由
+    _assess_delivered_snapshot 传入快照本体实读身份，
+    生产路径分支恒不传（恒 None）——生产活文件不挂快照
+    身份。segment 追加到 detail 尾部，ident 三字段
     填入 AssetStatus 的快照身份字段。"""
     kw = dict(ident) if ident else {}
 
@@ -419,14 +421,10 @@ _MODEL_TABLES = ("fills", "positions", "paper_orders",
 _TRIAL_TABLES = ("trial_runs",)
 
 
-def assess_formal_pool(path=None, thresholds: Thresholds = None,
-                       today: date = None) -> AssetStatus:
-    """正式池（源资产/交付快照）：缺失=MISSING（非生成型资产，
-    不适用 NOT_GENERATED）。"""
-    th = thresholds or Thresholds.from_env()
-    today = today or date.today()
-    p = Path(path) if path else paths.PROD_POOL_DB
-    label = "正式池"
+def _assess_pool_file(p: Path, label: str, th: Thresholds,
+                      today: date) -> AssetStatus:
+    """池文件本体判定（生产正式池既有口径，逐字不变）：
+    缺失=MISSING、结构不符=INVALID、新鲜度走池口径。"""
     if not p.exists():
         return _status("formal_pool", label, MISSING,
                        "正式池文件不存在：%s" % p, p)
@@ -452,6 +450,222 @@ def assess_formal_pool(path=None, thresholds: Thresholds = None,
         conn.close()
     return _pool_freshness_status("formal_pool", label, p,
                                   data_date, th, today)
+
+
+def _read_json_file(p: Path):
+    """只读解析 JSON 文件为 dict；缺失/损坏/顶层非对象
+    一律 None（调用方据文件是否存在区分缺失与损坏）。"""
+    try:
+        obj = json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _delivered_snapshot(runtime: Path):
+    """落位目录当前代交付快照的本体校验（只读）。
+
+    返回 (kind, payload)：
+    - ("absent", None)：无交付清单——本环境从未落位交付
+      快照，调用方按无快照处理；
+    - ("invalid", reason)：清单所列快照本体与 meta/清单/
+      provenance 任一记录不符——快照在位但身份核对不过，
+      调用方须落 INVALID 如实呈现，绝不回退 READY；
+    - ("ok", info)：快照本体经三方交叉核对一致，info 含
+      path/version/generated_at/sha256/delivery_id/
+      content_digest（均为实读值）。
+
+    校验对象是快照本体（snapshots/pool_snapshot_v{n}.db）
+    与其 meta、交付清单、provenance 记录，不读工作副本
+    状态——正式池状态不得由 pool_work 的 READY 推导
+    （用户 2026-12-06 21:44 验收重点）。
+    """
+    runtime = Path(runtime)
+    manifest_path = runtime / "delivery_manifest.json"
+    manifest = _read_json_file(manifest_path)
+    if manifest is None:
+        if manifest_path.exists():
+            return ("invalid",
+                    "交付清单 delivery_manifest.json 不可解析，"
+                    "无法核对快照身份")
+        return ("absent", None)
+    ver = manifest.get("snapshot_version")
+    if isinstance(ver, bool) or not isinstance(ver, int):
+        return ("invalid",
+                "交付清单 snapshot_version 缺失或不合法：%r"
+                % (ver,))
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        return ("invalid", "交付清单 files 结构不符")
+    snap_rel = "snapshots/pool_snapshot_v%d.db" % ver
+    meta_rel = "snapshots/pool_snapshot_v%d.meta.json" % ver
+    if snap_rel not in files or meta_rel not in files:
+        return ("invalid",
+                "交付清单未列当前代快照文件（%s）" % snap_rel)
+    snap = runtime / snap_rel
+    meta_p = runtime / meta_rel
+    if not snap.is_file():
+        return ("invalid", "清单所列快照文件缺失：%s" % snap)
+    if not meta_p.is_file():
+        return ("invalid", "清单所列快照 meta 缺失：%s" % meta_p)
+    meta = _read_json_file(meta_p)
+    if meta is None:
+        return ("invalid", "快照 meta 不可解析：%s" % meta_p)
+    if meta.get("version") != ver:
+        return ("invalid",
+                "快照 meta 版本 %r 与清单 snapshot_version "
+                "%r 不一致" % (meta.get("version"), ver))
+    meta_sha = meta.get("sha256")
+    if not meta_sha:
+        return ("invalid", "快照 meta 未记录 sha256，"
+                           "身份无从核对")
+    try:
+        actual_sha = _sha256_file(snap)
+    except OSError as exc:
+        return ("invalid", "快照文件不可读：%s" % exc)
+    if actual_sha != meta_sha:
+        return ("invalid",
+                "快照文件 SHA 与 meta 记录不一致（文件实测 "
+                "%s…，meta 记录 %s…）"
+                % (actual_sha[:12], str(meta_sha)[:12]))
+    entry = files.get(snap_rel)
+    if isinstance(entry, dict) and entry.get("sha256") \
+            and entry["sha256"] != actual_sha:
+        return ("invalid", "快照文件 SHA 与交付清单记录不一致")
+    prov_p = runtime / "provenance.json"
+    prov = _read_json_file(prov_p)
+    if prov is None and prov_p.exists():
+        return ("invalid", "provenance.json 不可解析，无法完成"
+                           "快照身份交叉核对")
+    if prov is not None:
+        if prov.get("snapshot_version") is not None \
+                and prov.get("snapshot_version") != ver:
+            return ("invalid",
+                    "provenance 快照版本 %r 与清单 %r 不一致"
+                    % (prov.get("snapshot_version"), ver))
+        if prov.get("snapshot_sha256") is not None \
+                and prov.get("snapshot_sha256") != actual_sha:
+            return ("invalid",
+                    "provenance 记录的快照 SHA 与快照文件"
+                    "实测不一致")
+    info = {"path": snap, "version": ver,
+            "generated_at": meta.get("generated_at"),
+            "sha256": actual_sha,
+            "delivery_id": manifest.get("delivery_id"),
+            "content_digest": manifest.get(
+                "content_digest_total")}
+    return ("ok", info)
+
+
+def _assess_delivered_snapshot(info: dict, th: Thresholds,
+                               today: date) -> AssetStatus:
+    """交付快照本体的池判定：结构探针 + 池新鲜度口径
+    （宽限沿既有定版值，不因换路径放宽）；标签明示
+    「正式池（交付快照）」，身份字段填快照实读身份。"""
+    label = "正式池（交付快照）"
+    p = info["path"]
+    try:
+        probe = _probe_sqlite(p, _POOL_TABLES)
+    except sqlite3.Error as exc:
+        return _status("formal_pool", label, INVALID,
+                       "交付快照只读打开/校验失败：%s" % exc, p)
+    conn = probe["conn"]
+    try:
+        if probe["quick_check"] != "ok":
+            return _status("formal_pool", label, INVALID,
+                           "交付快照完整性校验未通过：%s"
+                           % probe["quick_check"], p)
+        if probe["missing_tables"]:
+            return _status("formal_pool", label, INVALID,
+                           "交付快照必需表缺失：%s"
+                           % ", ".join(probe["missing_tables"]), p)
+        data_date = _scalar(
+            conn, "SELECT MAX(date(discovered_at))"
+                  " FROM discovery_events")
+    finally:
+        conn.close()
+    segment = ("数据来源为已交付快照本体（非生产活文件），"
+               "快照文件 SHA 已与 meta、交付清单及 "
+               "provenance 记录交叉核对一致")
+    if info.get("delivery_id"):
+        segment += "；delivery_id %s" % info["delivery_id"]
+    ident = {"snapshot_version": info["version"],
+             "snapshot_generated_at": info.get("generated_at"),
+             "snapshot_sha256": info["sha256"]}
+    return _pool_freshness_status("formal_pool", label, p,
+                                  data_date, th, today,
+                                  ident=ident, segment=segment)
+
+
+def assess_formal_pool(path=None, thresholds: Thresholds = None,
+                       today: date = None) -> AssetStatus:
+    """正式池（源资产/交付快照）：缺失=MISSING（非生成型资产，
+    不适用 NOT_GENERATED）。
+
+    路径解析三级（2026-12-06 正式池修复批，用户裁定）：
+    1. 显式 path 或生产路径文件在位 → 本体判定，口径逐字
+       不变（生产路径仍权威，生产语境零漂移）；
+    2. 生产路径缺失、落位目录有校验通过的当前代交付快照
+       → 解析到快照本体，按「正式池（交付快照）」呈现
+       （身份/新鲜度均以快照实读为准）；
+    3. 皆无 → MISSING 原文不变；快照在位但本体校验不过
+       → INVALID 如实呈现，绝不落 READY。
+    语境只由文件系统事实导出：不设开关、不读页面参数/
+    session、不读调用方可注入的环境标记。
+    """
+    th = thresholds or Thresholds.from_env()
+    today = today or date.today()
+    if path:
+        return _assess_pool_file(Path(path), "正式池", th, today)
+    p = paths.PROD_POOL_DB
+    if p.exists():
+        return _assess_pool_file(p, "正式池", th, today)
+    kind, payload = _delivered_snapshot(runtime_dir_peek())
+    if kind == "ok":
+        return _assess_delivered_snapshot(payload, th, today)
+    if kind == "invalid":
+        return _status("formal_pool", "正式池（交付快照）",
+                       INVALID, payload,
+                       runtime_dir_peek()
+                       / "delivery_manifest.json")
+    return _status("formal_pool", "正式池", MISSING,
+                   "正式池文件不存在：%s" % p, p)
+
+
+def delivery_identity(runtime=None) -> dict:
+    """已落位 bundle 的交付身份（只读，供页面呈现）。
+
+    实读落位目录 delivery_manifest.json 与 provenance.json：
+    delivery_id 取两文件的 delivery_id，content_digest 取
+    清单 content_digest_total 与 provenance 的
+    snapshot_content_digest_total，snapshot_version 同理。
+    两源都声明且一致才给出值；仅一源声明时以该源为准；
+    两源冲突 → 该字段落 None（呈现层显缺失，不取其一
+    冒充一致，不以 prev 代当前代）。文件缺失/不可解析
+    → 全 None。本函数不触发拉取、不改任何文件。
+    """
+    rt = Path(runtime) if runtime else runtime_dir_peek()
+    manifest = _read_json_file(rt / "delivery_manifest.json") \
+        or {}
+    prov = _read_json_file(rt / "provenance.json") or {}
+
+    def _agree(*vals):
+        seen = [v for v in vals if v is not None]
+        if not seen:
+            return None
+        return seen[0] if all(v == seen[0] for v in seen) \
+            else None
+
+    return {
+        "delivery_id": _agree(manifest.get("delivery_id"),
+                              prov.get("delivery_id")),
+        "content_digest": _agree(
+            manifest.get("content_digest_total"),
+            prov.get("snapshot_content_digest_total")),
+        "snapshot_version": _agree(
+            manifest.get("snapshot_version"),
+            prov.get("snapshot_version")),
+    }
 
 
 # ------------------------------------------------------------------

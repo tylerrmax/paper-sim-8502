@@ -16,11 +16,21 @@
   只出现在 04 页代码段，03 页代码段无任何写调用；
 - 缺失显缺失（「—缺失—」），不以 0 冒充；状态一律
   色 + 文字双标；A 股口径红涨绿跌。
+- 数据资产异常按六态呈现（terminal.datastate）：尚未生成 /
+  缺失 / 已过期 / 损坏 / 上游不可用分开说明，单区块降级
+  不拖垮整页；判定只读，资产全 READY 时呈现与原行为一致。
+- 数据资产远端拉取（2026-12-06 入口接线批）：在任何页面
+  读数之前、每会话只调一次 cloudpull.ensure_data()，结果
+  在全局状态栏以「远端拉取」行如实呈现；拉取只负责把
+  私有仓 bundle 落位本地 trial_runtime，判定与消费口径
+  （datastate 六态、queries）不变，拉取失败不阻塞渲染、
+  不改变任何门禁/下单语义。
 后端包并行实现中：导入或取数失败时如实呈现不可用原因，
 环境态取不到时按禁止新开仓呈现，绝不静默放行。
 """
 from __future__ import annotations
 
+import os
 from datetime import datetime
 
 import pandas as pd
@@ -52,6 +62,18 @@ try:
     from market_first.terminal import queries as term_q
 except Exception:  # noqa: BLE001
     term_q = None
+
+try:
+    from market_first.terminal import datastate as term_ds
+except Exception:  # noqa: BLE001
+    term_ds = None
+
+try:
+    from market_first.terminal import cloudpull as term_pull
+except Exception:  # noqa: BLE001
+    term_pull = None
+
+_ASSETS = {}
 
 FILL_MODEL_VERSION = FALLBACK_FILL_MODEL
 if mt_params is not None:
@@ -100,7 +122,13 @@ def _conn():
 
 
 def _rows(data, *keys):
-    """从后端返回中提取行列表（兼容 dict 包裹与裸 list）。"""
+    """从后端返回中提取行列表（兼容 dict 包裹与裸 list）。
+
+    双形态兼容（展示线唯一解包点，查验 B-1）：除顶层键外，
+    还下钻 delegate 包装形态 {available, data: 内层dict} 与
+    Q_CHAIN_TRACE 的 terminal 包装，在内层按同一组键查找。
+    J-FIX-8 若在查询侧改为透传形态，顶层键直接命中、本函数
+    行为不变——两侧修复不叠加，整合时只对账、不双改。"""
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
@@ -108,7 +136,32 @@ def _rows(data, *keys):
             v = data.get(k)
             if isinstance(v, list):
                 return v
+            if k == "data" and isinstance(v, dict):
+                inner = _rows(v, *keys)
+                if inner:
+                    return inner
+        term = data.get("terminal")
+        if isinstance(term, dict):
+            inner = _rows(term, *keys)
+            if inner:
+                return inner
     return []
+
+
+def _unwrap(data):
+    """取 delegate 包装的内层载荷 dict（无包装时原样返回）；
+    与 _rows 同为 B-1 消费侧解包点，供标量字段读取下钻。"""
+    cur = data
+    for _ in range(3):
+        if not isinstance(cur, dict):
+            return cur
+        nxt = cur.get("data")
+        if not isinstance(nxt, dict):
+            nxt = cur.get("terminal")
+        if not isinstance(nxt, dict):
+            return cur
+        cur = nxt
+    return cur
 
 
 def _val(data, *keys):
@@ -147,10 +200,74 @@ def _chg_text(v):
     return "⚪ 平 0"
 
 
-def _unavailable(data):
+def _asset_status(key):
+    """取某数据资产的六态判定（判定层不可用时返回 None）。"""
+    if term_ds is None:
+        return None
+    try:
+        return (_ASSETS or {}).get(key)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_NOTICED = set()
+
+
+def _asset_notice(*keys):
+    """渲染给定资产中非 READY 的状态提示（色+文字双标）；
+    同一资产在同一轮渲染中只完整提示一次（后续区块由
+    _unavailable 留状态短标，避免整页重复刷屏）。有任一
+    非 READY 被渲染返回 True；判定层不可用或资产全 READY
+    时不渲染、返回 False（页面行为与无状态层时一致）。"""
+    shown = False
+    for key in keys:
+        if key in _NOTICED:
+            continue
+        status = _asset_status(key)
+        if status is None or status.ok:
+            continue
+        _NOTICED.add(key)
+        if status.state in (term_ds.STALE, term_ds.NOT_GENERATED):
+            st.warning(status.notice())
+        else:
+            st.error(status.notice())
+        shown = True
+    return shown
+
+
+def _unavailable(data, assets=()):
     if isinstance(data, dict) and data.get("available") is False:
+        # 区块取数失败时优先按数据资产六态呈现（区分尚未生成/
+        # 缺失/已过期/损坏/上游不可用），不再笼统报「取数失败」；
+        # 相关资产全 READY 时保留原通用原因（真实查询错误）。
+        if assets:
+            bad = [k for k in assets
+                   if _asset_status(k) is not None
+                   and not _asset_status(k).ok]
+            if bad:
+                if _asset_notice(*assets):
+                    return True
+                st.error("数据不可用：%s（完整说明见本页上方"
+                         "资产状态提示）"
+                         % _asset_status(bad[0]).headline())
+                return True
         st.error("数据不可用：%s" % (data.get("reason") or MISSING))
         return True
+    # delegate 包装形态下外层 available=True 不透传内层结论：
+    # 以内层 available/reason 为准呈现原因（查验 B-1 / F-3），
+    # 页面不再只显 —缺失— 而吞掉「试用运行器尚未运行」等原因。
+    if isinstance(data, dict):
+        wrappers = [data.get("data")]
+        term = data.get("terminal")
+        if isinstance(term, dict):
+            wrappers.append(term)
+            wrappers.append(term.get("data"))
+        for inner in wrappers:
+            if isinstance(inner, dict) \
+                    and inner.get("available") is False:
+                st.error("数据不可用：%s"
+                         % (inner.get("reason") or MISSING))
+                return True
     return False
 
 
@@ -248,10 +365,74 @@ def _load_status(conn):
 # 全局状态栏（每页常驻）：数据全部来自 Q_STATUS_GLOBAL
 # ------------------------------------------------------------------
 
+def _quote_observed(m):
+    """该市场是否有真实行情观测输入：报价时点存在才算已观测。
+
+    网页进程内 QuoteGate 从未被喂数时，state 是构造默认 LIVE、
+    quote_ts 为空——无据默认态不得呈现为「实时」（查验 F-1）。
+    只用于呈现判定，不参与任何门禁/下单逻辑。"""
+    return isinstance(m, dict) and (
+        m.get("quote_ts") is not None or m.get("quote_at") is not None)
+
+
+def _data_source_notice(status):
+    """数据来源身份呈现（J-FIX-15 展示线落实）：明示当前进程实际
+    读的是哪一份模型交易库。env 未设时后端默认回退仓库内试用
+    副本、该副本可能陈旧——须明示来源与日期，不得与读生产库
+    呈现无差异（查验 F-6 / R-A4）。只读呈现：不改 A2 默认落点、
+    不改任何读取路径。"""
+    if mt_db is None:
+        return None
+    env_path = os.environ.get("PAPER_SIM_MODEL_DB")
+    try:
+        path = str(mt_db.TRIAL_DB)
+    except Exception:  # noqa: BLE001
+        path = None
+    mtime = None
+    if path:
+        try:
+            mtime = datetime.fromtimestamp(
+                os.path.getmtime(path)).isoformat(timespec="seconds")
+        except OSError:
+            mtime = None
+    dates = "日报截至 %s｜账本末笔成交 %s" % (
+        (_val(status, "daily_report_asof")
+         if isinstance(status, dict) else None) or MISSING,
+        (_val(status, "ledger_asof")
+         if isinstance(status, dict) else None) or MISSING)
+    if env_path:
+        return ("info", "数据来源：模型交易库（环境变量指定）%s｜"
+                "文件更新 %s｜%s"
+                % (path or MISSING, mtime or MISSING, dates))
+    return ("warning",
+            "⚠️ 数据来源：仓库内试用副本（未设置 PAPER_SIM_MODEL_DB"
+            " 时的默认回退）%s｜文件更新 %s｜%s——此副本可能陈旧，"
+            "勿与生产库混同"
+            % (path or MISSING, mtime or MISSING, dates))
+
+
+def _build_info():
+    """构建标识（build_info.json，同步脚本推送时写入）：commit +
+    built_at。文件不存在（如本地未同步副本）时返回 None——页面
+    如实显缺失，不猜测版本（2026-12-03 Cloud 验收缺项之一：
+    页面无版本可核）。"""
+    try:
+        import json
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "build_info.json")
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and d.get("commit"):
+            return d
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def render_status_bar(status, gate):
     st.markdown("### 全局状态栏")
     st.caption("行情五态图例：🟢 实时｜🟡 延迟｜🟠 过期｜"
-               "🔴 断流｜⚫ 停牌/休市")
+               "🔴 断流｜⚫ 停牌/休市｜⚪ 未观测（无行情输入）")
     if not isinstance(status, dict) or \
             status.get("available") is False:
         st.error("🔴 状态取数失败（断流）：%s"
@@ -277,34 +458,101 @@ def render_status_bar(status, gate):
                 continue
             state = str(m.get("state") or m.get("status") or MISSING)
             bad = any(b in state for b in BAD_MARKET_STATES)
-            icon = "🔴" if bad else "🟢"
+            observed = _quote_observed(m)
+            if not observed and not bad:
+                # 无观测输入：默认态不冒充实时态（只改呈现，
+                # 门禁与下单禁用逻辑不在此处、保持不变）
+                icon = "⚪"
+                disp_state = "未观测（无行情输入）"
+            else:
+                icon = "🔴" if bad else "🟢"
+                disp_state = state
             cols[i].markdown(
                 "**%s %s｜%s**  \n报价时点：%s｜已过期：%s 秒"
-                % (icon, m.get("market") or MISSING, state,
-                   m.get("quote_at") or MISSING,
+                % (icon, m.get("market") or MISSING, disp_state,
+                   m.get("quote_ts") or m.get("quote_at") or MISSING,
                    m.get("stale_seconds")
                    if m.get("stale_seconds") is not None else MISSING))
             if bad:
                 cols[i].error("行情%s：该市场数据不可信，"
                               "相关下单已禁用" % state)
+            elif not observed:
+                cols[i].warning("⚪ 行情未观测：网页进程尚无行情"
+                                "输入，五态为无据默认，不作实时依据")
     else:
         st.error("🔴 行情五态：缺失（状态服务无返回）——"
                  "按断流呈现，下单禁用")
     env_txt = "允许新开仓" if gate.get("env_allows_buy") else "禁止新开仓"
     cb = gate.get("circuit_breaker")
-    cb_txt = ("已触发" if cb else "未触发") if cb is not None else MISSING
+    if cb is None:
+        # 网页进程无独立熔断观测输入；页面下单实际经 _GATECTX
+        # （None 按未触发构造下单口径），呈现与该有效口径一致
+        # 并注明来源，不再只显缺失（查验 F-4）。仅改呈现文字，
+        # GateCtx 构造与下单逻辑零改动。
+        cb_txt = "未触发（页面下单口径，无独立熔断观测）"
+    else:
+        cb_txt = "已触发" if cb else "未触发"
+    ds = status.get("data_sources") if isinstance(status, dict) \
+        else None
+    if isinstance(ds, dict):
+        # 后端实际产出键名为 data_sources（汇总 dict），页面此前
+        # 读单数 data_source 恒缺失（查验 F-4）：按汇总字段呈现
+        ds_txt = "市场 %s 个（异常 %s）｜撮合暂停订单 %s" % (
+            ds.get("markets_total")
+            if ds.get("markets_total") is not None else MISSING,
+            ds.get("markets_abnormal")
+            if ds.get("markets_abnormal") is not None else MISSING,
+            ds.get("orders_matching_halted")
+            if ds.get("orders_matching_halted") is not None
+            else MISSING)
+    else:
+        ds_txt = _val(status, "data_source", "source_summary") \
+            or MISSING
+    bi = _build_info()
+    bi_txt = ("%s（%s）" % (str(bi["commit"])[:12],
+                            bi.get("built_at") or MISSING)) \
+        if bi else MISSING
     st.markdown(
         "门禁环境态：**%s**｜熔断态：**%s**｜数据源：%s｜"
-        "模型/参数版本：**%s**｜数据截至：行情 %s ／ 账本 %s｜"
+        "模型/参数版本：**%s**｜构建版本：**%s**｜"
+        "数据截至：行情 %s ／ 账本末笔成交 %s ／ 日报截至 %s｜"
         "闸门联动：%s"
         % (env_txt, cb_txt,
-           _val(status, "data_source", "source_summary") or MISSING,
-           FILL_MODEL_VERSION,
+           ds_txt,
+           FILL_MODEL_VERSION, bi_txt,
            _val(status, "quote_asof", "asof_quote") or MISSING,
            _val(status, "ledger_asof", "asof_ledger") or MISSING,
+           _val(status, "daily_report_asof") or MISSING,
            _val(status, "gate_linkage", "linkage") or MISSING))
+    notice = _data_source_notice(status)
+    if notice is not None:
+        if notice[0] == "warning":
+            st.warning(notice[1])
+        else:
+            st.caption(notice[1])
     if gate.get("env_note"):
         st.error("🔴 %s" % gate["env_note"])
+    pull = globals().get("_PULL")
+    if isinstance(pull, dict) and pull.get("status"):
+        # 远端拉取行（2026-12-06 接线批）：与数据资产六态
+        # 并列呈现，只含无值信息（仓/分支/前缀/凭证在位
+        # 布尔），token 值绝不出现；色 + 文字双标，失败
+        # 态如实红标、空态/无凭证黄标，不冒充已拉取。
+        pstatus = pull["status"]
+        pline = ("远端拉取：**%s**｜%s｜拉取时刻：%s｜仓：%s｜"
+                 "分支：%s｜前缀：%s｜凭证在位：%s"
+                 % (pstatus, pull.get("detail") or MISSING,
+                    pull.get("at") or MISSING,
+                    pull.get("repo") or MISSING,
+                    pull.get("branch") or MISSING,
+                    pull.get("prefix") or MISSING,
+                    "是" if pull.get("token_present") else "否"))
+        if pstatus in ("FETCH_FAILED", "REJECTED", "TORN_NO_PREV"):
+            st.error("🔴 " + pline)
+        elif pstatus in ("NO_CREDENTIALS", "REMOTE_MISSING"):
+            st.warning("🟡 " + pline)
+        else:
+            st.markdown("🟢 " + pline)
     st.divider()
 
 
@@ -372,6 +620,78 @@ def _frozen_quote_note(status):
                else MISSING))
 
 
+# ------------------------------------------------------------------
+# 远端拉取接线（2026-12-06 入口接线批，用户单独批准实施）：
+# 会话级单次守卫 + 状态呈现材料。拉取本体在 cloudpull 层，
+# 本层只负责「何时调、调几次、结果如何如实呈现」。
+# ------------------------------------------------------------------
+
+_PULL_SESSION_KEY = "mt_cloud_pull"
+
+
+def _pull_config_echo():
+    """拉取配置的无值回显：仓 slug / 分支 / 前缀 / 凭证是否
+    在位（布尔）。token 值只判在位、绝不取值进呈现与日志；
+    解析失败或无凭证时返回全缺失，呈现层如实显缺失。"""
+    echo = {"repo": None, "branch": None, "prefix": None,
+            "token_present": False}
+    if term_pull is None:
+        return echo
+    try:
+        cfg = term_pull.resolve_config()
+    except Exception:  # noqa: BLE001
+        return echo
+    if not cfg:
+        return echo
+    echo["repo"] = cfg.get("data_repo")
+    echo["branch"] = cfg.get("data_repo_branch")
+    echo["prefix"] = cfg.get("data_repo_prefix")
+    echo["token_present"] = bool(cfg.get("data_repo_token"))
+    return echo
+
+
+def _ensure_cloud_data_once():
+    """会话级单次远端拉取：每会话只调一次
+    cloudpull.ensure_data()。
+
+    Streamlit 每次交互整脚本重跑，禁止每次重跑都打
+    GitHub；结果（状态 / 说明 / 拉取时刻 / 无值配置回显）
+    存 session_state 供状态栏呈现，新会话/应用重启时
+    重拉。守卫键为内部保留键、无任何控件绑定，页面参数
+    与调用方既不能跳过首次拉取、也不能重复触发。
+    ensure_data 本身不外抛（异常一律落 status），接线层
+    再加一层防御：异常落 FETCH_FAILED 如实呈现，不阻塞
+    页面渲染、不改变任何门禁/下单语义。
+    """
+    try:
+        cached = st.session_state.get(_PULL_SESSION_KEY)
+    except Exception:  # noqa: BLE001
+        cached = None
+    if isinstance(cached, dict) and cached.get("status"):
+        return cached
+    if term_pull is None:
+        result = {"status": "FETCH_FAILED",
+                  "detail": "拉取层导入失败，远端数据未拉取"}
+    else:
+        try:
+            result = term_pull.ensure_data()
+        except Exception as exc:  # noqa: BLE001 - 接线层防御
+            result = {"status": "FETCH_FAILED",
+                      "detail": "接线层未预料异常：%s" % exc}
+    if not isinstance(result, dict) or not result.get("status"):
+        result = {"status": "FETCH_FAILED",
+                  "detail": "拉取层无返回（缺失）"}
+    record = {"status": result.get("status"),
+              "detail": result.get("detail"),
+              "at": datetime.now().isoformat(timespec="seconds")}
+    record.update(_pull_config_echo())
+    try:
+        st.session_state[_PULL_SESSION_KEY] = record
+    except Exception:  # noqa: BLE001
+        pass
+    return record
+
+
 st.set_page_config(page_title="8502 模型交易终端",
                    layout="wide")
 st.title("8502 模型交易终端")
@@ -379,10 +699,41 @@ st.caption("模型交易（纸面订单全生命周期模拟），不接券商�
            "不发送真实订单；评分均为 PROPOSAL（未冻结）；"
            "结论 INSUFFICIENT 如实呈现。")
 
+# 远端拉取先于一切页面读数（Q_STATUS_GLOBAL 构建与数据
+# 资产六态判定都读本地落位结果，拉取必须排在它们之前）。
+_PULL = _ensure_cloud_data_once()
+
 _CONN = _conn()
+
+
+def _assess_assets():
+    """全数据资产六态判定（只读）；判定层缺失/异常时返回空
+    字典，页面回退到原通用呈现，绝不因判定本身崩溃。"""
+    if term_ds is None:
+        return {}
+    try:
+        return term_ds.assess_all()
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+_ASSETS = _assess_assets()
 _STATUS, _GATE, _QGATE = _load_status(_CONN)
 _GATECTX = _make_gate_ctx(_GATE)
+if isinstance(_STATUS, dict) and _STATUS.get("available") is False:
+    # 状态服务取数失败时，若模型库本身处于非 READY 态，状态栏
+    # 的失败原因直接改写为资产六态短标，不再透出
+    # 「'NoneType' object has no attribute 'execute'」一类
+    # 笼统报错；完整说明由下方资产状态提示给出。
+    _mdb = _asset_status("model_db")
+    if _mdb is not None and not _mdb.ok:
+        _STATUS = dict(_STATUS)
+        _STATUS["reason"] = ("%s（完整说明见下方资产状态提示）"
+                             % _mdb.headline())
 render_status_bar(_STATUS, _GATE)
+# 状态栏断流/取数失败时，紧随其后给出模型库六态说明（为何
+# 断流：未生成/缺失/损坏/过期），不再只剩笼统的断流二字。
+_asset_notice("model_db")
 
 if "mt_goto" in st.session_state:
     st.session_state["mt_page"] = st.session_state.pop("mt_goto")
@@ -411,6 +762,40 @@ with st.sidebar.expander("全链追溯（Q_CHAIN_TRACE）", expanded=False):
                         _val(_tr, "decision_id") or MISSING))
             _show_rows(_rows(_tr, "fills", "steps"))
 
+# 数据资产状态（侧栏常驻，任一页可查；只读判定，含路径与
+# 数据截至，便于区分未生成/缺失/过期/损坏/上游不可用）
+with st.sidebar.expander("数据资产状态（六态）", expanded=False):
+    if term_ds is None or not _ASSETS:
+        st.write("状态判定层不可用（缺失）")
+    else:
+        for _akey in ("formal_pool", "pool_work", "trial_db",
+                      "model_db", "pilot"):
+            _ast = _ASSETS.get(_akey)
+            if _ast is None:
+                continue
+            _snap_line = ""
+            if _akey == "pool_work" and _ast.state in (
+                    term_ds.READY, term_ds.STALE):
+                # F-2/J-FIX-3：pool_work 在 READY/STALE 返回点
+                # 已读 provenance——齐备/错配填声明值走身份行，
+                # 缺失/损坏三字段为 None、明示溯源信息缺失
+                if _ast.snapshot_version is not None:
+                    _snap_line = (
+                        "  \n快照：v%s｜生成：%s｜SHA：%s…"
+                        % (_ast.snapshot_version,
+                           _ast.snapshot_generated_at,
+                           str(_ast.snapshot_sha256)[:12]))
+                else:
+                    _snap_line = "  \n快照：溯源信息缺失"
+            st.markdown("**%s**  \n%s｜数据截至：%s｜路径：%s%s"
+                        % (_ast.headline(), _ast.detail or "—",
+                           _ast.data_asof or MISSING,
+                           _ast.path or MISSING, _snap_line))
+        st.caption("六态：就绪 READY / 尚未生成 NOT_GENERATED / "
+                   "缺失 MISSING / 已过期 STALE / 损坏 INVALID / "
+                   "上游不可用 SOURCE_UNAVAILABLE；判定只读，"
+                   "新鲜度阈值为建议值（未裁定）")
+
 # === PAGE_01_WORKBENCH ===
 if _PAGE == PAGES[0]:
     st.header("01 工作台")
@@ -418,6 +803,7 @@ if _PAGE == PAGES[0]:
                    _CONN, _GATE) if mt_q is not None else \
         {"available": False, "reason": "后端未就绪"}
     st.subheader("W 区 · 三计数（口径不同，不可相加）")
+    _asset_notice("pool_work", "trial_db")
     if not _unavailable(counts):
         inner = counts.get("data") if isinstance(counts, dict) \
             else None
@@ -443,7 +829,7 @@ if _PAGE == PAGES[0]:
     st.subheader("市场总览")
     mkt = _call(getattr(mt_q, "Q_MKT_OVERVIEW", None), _CONN) \
         if mt_q is not None else {"available": False}
-    if not _unavailable(mkt):
+    if not _unavailable(mkt, assets=("model_db",)):
         rows = _rows(mkt, "indices", "rows")
         for r in rows:
             if isinstance(r, dict) and r.get("change_pct") is not None:
@@ -454,7 +840,7 @@ if _PAGE == PAGES[0]:
     st.subheader("风险与异常（集中区）")
     alerts = _call(getattr(mt_q, "Q_RISK_ALERTS", None), _CONN) \
         if mt_q is not None else {"available": False}
-    if not _unavailable(alerts):
+    if not _unavailable(alerts, assets=("model_db",)):
         arows = _rows(alerts, "alerts", "rows")
         if arows:
             for a in arows:
@@ -462,7 +848,8 @@ if _PAGE == PAGES[0]:
                     st.error("🔴 **%s**：%s"
                              % (a.get("title") or a.get("kind")
                                 or MISSING,
-                                a.get("detail") or MISSING))
+                                a.get("detail") or a.get("reason")
+                                or MISSING))
         else:
             st.write("无风险与异常（或缺失，见状态栏）")
         st.caption("承接：数据健康 / 账本核对 / 风控指标 / "
@@ -480,6 +867,7 @@ if _PAGE == PAGES[0]:
                 st.rerun()
 
     st.subheader("待办")
+    _asset_notice("pool_work", "trial_db")
     todo = _call(getattr(mt_q, "Q_TODO", None), _CONN) \
         if mt_q is not None else {"available": False}
     if not _unavailable(todo):
@@ -492,7 +880,7 @@ if _PAGE == PAGES[0]:
                      _CONN, acct) if mt_q is not None else \
             {"available": False}
         st.write("**%s**" % acct)
-        if not _unavailable(summ):
+        if not _unavailable(summ, assets=("model_db",)):
             _show_rows(_rows(summ, "rows") or
                        ([summ] if isinstance(summ, dict) else []))
 
@@ -597,6 +985,7 @@ if _PAGE == PAGES[1]:
         ["① 下单票", "② 订单簿", "③ 成交", "④ 持仓", "⑤ 意图收件箱"])
 
     with tab_ticket:
+        _asset_notice("model_db")
         acct = st.selectbox("账户（不提供 sim_crypto）",
                             list(ACCOUNTS),
                             index=list(ACCOUNTS).index(
@@ -632,9 +1021,26 @@ if _PAGE == PAGES[1]:
         st.markdown("可用资金：**%s**｜定仓建议量：**%s**"
                     % (avail if avail is not None else MISSING,
                        suggest if suggest is not None else MISSING))
+        est_fee = _val(summ, "est_fee") \
+            if isinstance(summ, dict) else None
+        est_note = ""
+        if est_fee is None and mt_params is not None \
+                and price and qty:
+            # 按当前输入试算（冻结费率 params.fee_for，只读呈现、
+            # 不落库、不影响下单校验）：有价（限价/条件单）才可
+            # 试算；市价单无价保持缺失。定仓建议量无仓位规则
+            # 口径输入，不产出、保持缺失（见交付文档分级）。
+            try:
+                est_fee = mt_params.fee_for(
+                    market, "BUY" if is_buy else "SELL",
+                    float(price) * int(qty))
+                est_note = "（按当前输入价格×数量与冻结费率试算）"
+            except Exception:  # noqa: BLE001
+                est_fee = None
         st.markdown("预估费用：按**组合费率 · 未拆分"
-                    "（P-10 已裁定沿用）**列示，预估值：**%s**"
-                    % (_val(summ, "est_fee") or MISSING))
+                    "（P-10 已裁定沿用）**列示，预估值：**%s**%s"
+                    % (est_fee if est_fee is not None else MISSING,
+                       est_note))
         if qty and qty % 100 != 0:
             st.warning("⚠️ 数量校验：非整手倍数（100 股/手），"
                        "提交将被拦截")
@@ -705,7 +1111,7 @@ if _PAGE == PAGES[1]:
                     "🔴 已拒 REJECTED｜🟤 过期 EXPIRED")
         orders = _call(getattr(mt_q, "Q_ORDERS", None), _CONN, {}) \
             if mt_q is not None else {"available": False}
-        if not _unavailable(orders):
+        if not _unavailable(orders, assets=("model_db",)):
             orows = _rows(orders, "orders", "rows")
             status_labels = {"PENDING": "⚪ 待报", "OPEN": "🔵 已报",
                              "PARTIAL": "🟡 部成", "FILLED": "🟢 已成",
@@ -824,7 +1230,7 @@ if _PAGE == PAGES[1]:
     with tab_fills:
         fills = _call(getattr(mt_q, "Q_FILLS", None), _CONN, {}) \
             if mt_q is not None else {"available": False}
-        if not _unavailable(fills):
+        if not _unavailable(fills, assets=("model_db",)):
             frows = []
             for r in _rows(fills, "fills", "rows"):
                 if isinstance(r, dict):
@@ -867,7 +1273,7 @@ if _PAGE == PAGES[1]:
             pos = _call(getattr(mt_q, "Q_POSITIONS", None),
                         _CONN, acct) if mt_q is not None else \
                 {"available": False}
-            if not _unavailable(pos):
+            if not _unavailable(pos, assets=("model_db",)):
                 prows = _recon_rows(_rows(pos, "positions", "rows"))
                 _show_rows(prows)
                 st.caption("持仓勾稽展开：冻结 + 可卖 + 当日买入"
@@ -888,7 +1294,7 @@ if _PAGE == PAGES[1]:
     with tab_inbox:
         inbox = _call(getattr(mt_q, "Q_INBOX", None), _CONN) \
             if mt_q is not None else {"available": False}
-        if not _unavailable(inbox):
+        if not _unavailable(inbox, assets=("model_db",)):
             irows = _rows(inbox, "items", "rows")
             _show_rows(irows)
             st.caption("收件箱含停留天数与到期提示（见上表列）；"
@@ -947,12 +1353,13 @@ if _PAGE == PAGES[1]:
 if _PAGE == PAGES[2]:
     st.header("03 账户（只读）")
     st.caption("本页零写操作：仅呈现与跳转，无任何写库按钮。")
+    _asset_notice("model_db")
     for acct in ACCOUNTS:
         st.subheader("模型账户 %s" % acct)
         summ = _call(getattr(mt_q, "Q_ACCT_SUMMARY", None),
                      _CONN, acct) if mt_q is not None else \
             {"available": False}
-        if not _unavailable(summ):
+        if not _unavailable(summ, assets=("model_db",)):
             avail = _val(summ, "available_cash")
             frozen = _val(summ, "frozen")
             mv = _val(summ, "position_value", "market_value")
@@ -1027,7 +1434,7 @@ if _PAGE == PAGES[2]:
         rev = _call(getattr(mt_q, "Q_REVIEW", None), _CONN, acct) \
             if mt_q is not None else {"available": False}
         st.write("**复盘统计（%s）**" % acct)
-        if not _unavailable(rev):
+        if not _unavailable(rev, assets=("model_db",)):
             if isinstance(rev, dict) and ("paper" in rev
                                           or "signal_level" in rev):
                 _show_rows([
@@ -1071,31 +1478,37 @@ if _PAGE == PAGES[3]:
     if _focus_note:
         st.caption("跨页来源：%s" % _focus_note)
     st.subheader("A 区 · 市场发现与机构证据")
+    _asset_notice("pool_work", "formal_pool")
     disc = _call(getattr(mt_q, "Q_DISCOVERY", None), _CONN) \
         if mt_q is not None else {"available": False}
-    if not _unavailable(disc):
+    if not _unavailable(disc, assets=("pool_work", "formal_pool")):
         _show_rows(_rows(disc, "rows", "events"))
         st.caption("龙虎榜机构榜 / 席位 / 事件流 / 板块证据状态；"
                    "机构影子筛选不入信号链（标注）")
 
     st.subheader("B 区 · 观察池筛选与校验")
+    _asset_notice("pool_work", "trial_db")
     scr = _call(getattr(mt_q, "Q_SCREEN", None), _CONN) \
         if mt_q is not None else {"available": False}
-    if not _unavailable(scr):
+    if not _unavailable(scr, assets=("pool_work", "trial_db")):
         _show_rows(_rows(scr, "rows", "results"))
+        _scr_in = _unwrap(scr)
         st.caption("筛选口径：%s｜运行号：%s｜数据日期：%s｜"
                    "含三重校验结果；评分 PROPOSAL（未冻结）"
-                   % (_val(scr, "definition", "basis") or MISSING,
-                      _val(scr, "run_id", "run_no") or MISSING,
-                      _val(scr, "data_date", "asof") or MISSING))
+                   % (_val(_scr_in, "definition", "basis") or MISSING,
+                      _val(_scr_in, "run_id", "run_no") or MISSING,
+                      _val(_scr_in, "data_date", "asof_date", "asof")
+                      or MISSING))
 
     st.subheader("C 区 · 候选对照条与统一草稿出口")
     res = _call(getattr(mt_q, "Q_RESEARCH", None), _CONN) \
         if mt_q is not None else {"available": False}
-    if not _unavailable(res):
+    if not _unavailable(res, assets=("trial_db", "pool_work",
+                                     "pilot")):
         _show_rows(_rows(res, "rows", "candidates"))
         st.caption("交集/差集、链状态见上表；评分 PROPOSAL、"
                    "结论 INSUFFICIENT 如实呈现")
+    _asset_notice("pilot")
     sym = st.text_input("候选代码（生成订单草稿）", key="c_sym")
     c_disc = st.text_input("chain 发现 ID", key="c_disc")
     c_brief = st.text_input("chain 备料 ID", key="c_brief")

@@ -457,10 +457,16 @@ def pull_bundle(runtime_dir=None, *, config: dict = None,
                       detail="落位失败：%s（prev 保留，下一轮"
                              "拉取可恢复）" % e)
     shutil.rmtree(staging, ignore_errors=True)
+    _ver = remote_manifest.get("snapshot_version")
+    _did = remote_manifest.get("delivery_id")
+    _detail = ("已落位交付一代（快照 v%s），落位前校验通过"
+               "（完整性/SHA/身份链）" % _ver)
+    if _did:
+        _detail += "；delivery_id：%s" % _did
     return finish(
         "INSTALLED",
-        snapshot_version=remote_manifest.get(
-            "snapshot_version"),
+        detail=_detail,
+        snapshot_version=_ver,
         freshness=chk["checks"]["freshness"]["detail"],
         **installed)
 

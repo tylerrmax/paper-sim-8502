@@ -45,12 +45,25 @@ def _meta(source='trial_db'):
     return {'source': source, 'granularity': 'L1'}
 
 def _delegate(fn_name, *a, **kw):
+    """J-FIX-8 查询侧透传（F-4 候选树）：内层结果的键合并至
+    顶层，页面 _rows/_val 可直接取到 rows/counts 等键；同名键
+    取序——available/reason 透传内层（内层胜），meta 外层胜
+    （包装元信息），data 键硬性保留并指向内层 dict 本身
+    （01 页三计数经 data.counts 读取，删之即静默无数据）。
+    内层抛异常时维持原失败形状。"""
     try:
         from market_first.terminal import queries as tq
         fn = getattr(tq, fn_name)
-        return {'available': True, 'data': fn(*a, **kw), 'meta': _meta('terminal.queries')}
+        inner = fn(*a, **kw)
     except Exception as e:
         return {'available': False, 'reason': str(e), 'data': None, 'meta': _meta('terminal.queries')}
+    if not isinstance(inner, dict):
+        return {'available': True, 'data': inner, 'meta': _meta('terminal.queries')}
+    out = dict(inner)
+    out['data'] = inner
+    out['meta'] = _meta('terminal.queries')
+    out.setdefault('available', True)
+    return out
 
 # ---------- 16 口径 ----------
 def Q_STATUS_GLOBAL(conn, gate, gate_ctx=None):
@@ -65,9 +78,14 @@ def Q_STATUS_GLOBAL(conn, gate, gate_ctx=None):
                       'linkage': 'normal' if ok else 'submit_disabled+matching_halted'}
     open_orders = conn.execute("SELECT COUNT(*) FROM paper_orders WHERE status IN ('PENDING','OPEN','PARTIAL')").fetchone()[0]
     ledger_asof = conn.execute("SELECT MAX(date) FROM fills").fetchone()[0]
+    try:
+        daily_report_asof = conn.execute("SELECT MAX(date) FROM daily_report").fetchone()[0]
+    except Exception:  # noqa: BLE001 - 无 daily_report 表的老口径库如实缺失
+        daily_report_asof = None
     halted = conn.execute("SELECT COUNT(*) FROM paper_orders WHERE matching_halted=1").fetchone()[0]
     out = {'available': True, 'markets': markets, 'open_orders': open_orders,
            'fill_model_version': params.FILL_MODEL_VERSION, 'ledger_asof': ledger_asof,
+           'daily_report_asof': daily_report_asof,
            'data_sources': {'markets_total': 2,
                             'markets_abnormal': sum(1 for v in markets.values() if v['state'] != 'LIVE'),
                             'orders_matching_halted': halted},
@@ -158,9 +176,15 @@ def Q_FILLS(conn, filters=None):
         if f.get(k):
             sql += " AND %s=?" % k; args.append(f[k])
     rows = []
+    fee_total = 0.0
     for r in conn.execute(sql + " ORDER BY id", args):
         d = dict(r); d['granularity'] = 'L1'; rows.append(d)
-    return {'available': True, 'fills': rows, 'count': len(rows), 'meta': _meta()}
+        fee_total += d.get('fee') or 0
+    # fee_total 为只读汇总（页面成交页底部此前恒缺失，查验 F-4）；
+    # 滑点合计不产出：滑点只烘进成交价、fills 无滑点字段，
+    # 反推即造数，保持页面缺失呈现。
+    return {'available': True, 'fills': rows, 'count': len(rows),
+            'fee_total': round(fee_total, 4), 'meta': _meta()}
 
 def Q_INBOX(conn):
     rows = [dict(r) for r in conn.execute("SELECT * FROM intent_inbox ORDER BY id")]

@@ -547,6 +547,22 @@ def render_status_bar(status, gate):
                     pull.get("branch") or MISSING,
                     pull.get("prefix") or MISSING,
                     "是" if pull.get("token_present") else "否"))
+        # 交付身份（2026-12-06 正式池修复批）：只读已落位
+        # provenance/交付清单的实读值（datastate
+        # .delivery_identity，两源一致才给出），便于页面上
+        # 直接核对本次落位是哪一代交付；缺失/冲突如实显
+        # 缺失，不以 prev 代当前代、不新增任何读取通道。
+        _ident = None
+        if term_ds is not None:
+            try:
+                _ident = term_ds.delivery_identity()
+            except Exception:  # noqa: BLE001
+                _ident = None
+        _did = (_ident or {}).get("delivery_id") or MISSING
+        _dig = (_ident or {}).get("content_digest") or MISSING
+        if _dig != MISSING and len(str(_dig)) > 16:
+            _dig = str(_dig)[:16] + "…"
+        pline += "｜交付：%s｜内容摘要：%s" % (_did, _dig)
         if pstatus in ("FETCH_FAILED", "REJECTED", "TORN_NO_PREV"):
             st.error("🔴 " + pline)
         elif pstatus in ("NO_CREDENTIALS", "REMOTE_MISSING"):

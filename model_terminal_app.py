@@ -1483,6 +1483,143 @@ if _PAGE == PAGES[2]:
                 "本页不提供任何写操作入口）")
 
 # === PAGE_04_DISCOVERY ===
+# 04 页 A/B/C 三区展示整改（2026-12-06 批次，只动本页）：布局、
+# 字段组织、展示状态与交互；取数仍走既有 queries（Q_DISCOVERY /
+# Q_SCREEN / Q_RESEARCH），写操作仍只有研究链 record_decision
+# 一条既有路径，无新增写入、无字段回写后端。展示口径：
+# - 缺失一律显「—缺失—」，不用 None / 0 冒充；筛选结果为空与
+#   暂无可用数据分开呈现，不静默隐藏缺失数据；
+# - 机构净买入是发现证据，不等于买入信号，页面不作此暗示，
+#   也不参与 B 区排序；
+# - 涨跌幅无前收数据源（观察池查询只给最新收盘），不计算、
+#   不展示涨跌；收盘缺失时不展示任何价格表现；缺板块不判断
+#   板块共振；缺数据质量记录不标记证据完整；
+# - 趋势突破型与低位潜力型分别标注、各自评分逻辑独立，
+#   未分类候选不套用任一评分（评分 PROPOSAL 未冻结）；
+# - 草稿出口只接受观察池内候选的选择：chain 三级 ID 由候选
+#   链路自动填充（发现链 / 研究档案以 chain_id 贯穿、备料以
+#   candidate_id 索引，与 02 页下单票只读带入口径一致），不
+#   接受手工填写；身份 / 备料 / 研究档案 / 研究决策任一不
+#   满足即阻断并说明原因；观察（watch）与放弃（drop）决策
+#   不得转成草稿；草稿不代表交易批准或实际下单。
+_P04_STATE_RANK = {"研究中": 0, "待验证": 1, "新发现": 2,
+                   "待备料": 3, "观察中": 4, "已归档": 5}
+_P04_TYPE_LABELS = {"breakout": "趋势突破型",
+                    "low_base": "低位潜力型",
+                    "unclassified": "未分类（待备料）"}
+
+
+def _p04_cell(v):
+    """展示单元格：缺失统一显缺失标记，不显 None / NaN。"""
+    if v is None:
+        return MISSING
+    if isinstance(v, float) and pd.isna(v):
+        return MISSING
+    return v
+
+
+def _p04_money(v):
+    """金额展示（元，千分位）；缺失显缺失，不转 0。"""
+    if v is None:
+        return MISSING
+    try:
+        return "{:,.0f}".format(float(v))
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _p04_frame(rows, spec):
+    """按 (源字段, 列标题, 格式化函数) 清单组织展示行；
+    源字段缺失或值为空一律显缺失标记。"""
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        item = {}
+        for src, title, fmt in spec:
+            v = r.get(src)
+            item[title] = fmt(v) if fmt else _p04_cell(v)
+        out.append(item)
+    return out
+
+
+def _p04_show(rows, spec, empty_text="暂无可用数据"):
+    if not rows:
+        st.write(empty_text)
+        return
+    st.dataframe(pd.DataFrame(_p04_frame(rows, spec)),
+                 width="stretch")
+
+
+def _p04_completeness(row):
+    """完整性派生（只读候选行内真实字段，不产生新判定）：
+    无备料记录 / 已备料无质量记录 / 已备料含 DQ 与覆盖状态，
+    三态分开呈现；无数据质量证明不标记证据完整。"""
+    if row.get("brief_status") is None:
+        return "待备料（无备料记录）"
+    dq = row.get("dq_status")
+    cov = row.get("coverage_status")
+    if dq is None and cov is None:
+        return "已备料（无数据质量记录）"
+    parts = []
+    if dq is not None:
+        parts.append("DQ:%s" % dq)
+    if cov is not None:
+        parts.append("覆盖:%s" % cov)
+    return "已备料｜" + "｜".join(parts)
+
+
+def _p04_evidence(row):
+    """机构发现证据派生（只读 discovery_reason 原文归类）。"""
+    reason = row.get("discovery_reason")
+    if not reason:
+        return "无发现记录"
+    if "机构" in str(reason):
+        return "机构席位净买入触发"
+    return "其他触发"
+
+
+def _p04_sorted(rows):
+    """B 区排序（三段稳定排序，依据均为行内真实字段）：
+    研究进度（研究中＞待验证＞新发现＞待备料＞观察中＞已归档）
+    → 数据日期新→旧 → 候选编号小→大。机构净买入不参与排序。"""
+    out = list(rows)
+    out.sort(key=lambda r: r.get("candidate_id")
+             if isinstance(r.get("candidate_id"), (int, float))
+             else 0)
+    out.sort(key=lambda r: str(r.get("data_date") or ""),
+             reverse=True)
+    out.sort(key=lambda r: _P04_STATE_RANK.get(
+        str(r.get("display_state")), 99))
+    return out
+
+
+def _p04_draft_blockers(row, research_ok):
+    """草稿生成前校验（纯读判定，不写任何数据）：返回阻断
+    原因列表，空列表才允许生成。校验候选身份、备料关联、
+    研究档案关联与研究决策状态；观察 / 放弃决策不转草稿。"""
+    blockers = []
+    if not row or not row.get("chain_id") \
+            or row.get("candidate_id") is None \
+            or not row.get("symbol"):
+        blockers.append("候选身份不完整（链 ID / 候选 ID / "
+                        "代码缺失，身份无法核验）")
+        return blockers
+    if row.get("brief_status") is None:
+        blockers.append("备料未生成（备料关联缺失，链路不完整）")
+    if not research_ok:
+        blockers.append("研究档案未建立（研究链未完成，"
+                        "未经研究验证）")
+    dec = row.get("decision")
+    if dec == "watch":
+        blockers.append("当前研究决策为观察（watch）："
+                        "观察不转交易指令")
+    elif dec == "drop":
+        blockers.append("当前研究决策为放弃（drop）："
+                        "已归档候选不生成草稿")
+    return blockers
+
+
 if _PAGE == PAGES[3]:
     st.header("04 选股与机构")
     _focus_cand = st.session_state.pop("mt_focus_candidate", None)
@@ -1493,54 +1630,280 @@ if _PAGE == PAGES[3]:
     _focus_note = st.session_state.pop("mt_focus_note", None)
     if _focus_note:
         st.caption("跨页来源：%s" % _focus_note)
+
     st.subheader("A 区 · 市场发现与机构证据")
     _asset_notice("pool_work", "formal_pool")
     disc = _call(getattr(mt_q, "Q_DISCOVERY", None), _CONN) \
         if mt_q is not None else {"available": False}
+    disc_rows = []
     if not _unavailable(disc, assets=("pool_work", "formal_pool")):
-        _show_rows(_rows(disc, "rows", "events"))
+        disc_rows = _rows(disc, "rows", "events")
+        _disc_in = _unwrap(disc)
+        st.caption("发现日期：%s｜事件 %s 条（新候选 %s / 更新 %s）"
+                   "｜%s｜%s"
+                   % (_p04_cell(_val(_disc_in, "date")),
+                      _p04_cell(_val(_disc_in, "events")),
+                      _p04_cell(_val(_disc_in, "new_candidates")),
+                      _p04_cell(_val(_disc_in,
+                                      "updated_candidates")),
+                      _val(_disc_in, "coverage_note") or MISSING,
+                      _val(_disc_in, "source_note") or MISSING))
+        _p04_show(disc_rows, [
+            ("symbol", "代码", None),
+            ("name", "名称", None),
+            ("market", "市场", None),
+            ("discovered_at", "发现日期",
+             lambda v: str(v)[:10] if v else MISSING),
+            ("inst_net", "机构净买入（元）", _p04_money),
+            ("trigger_condition", "触发原因", None),
+            ("source_id", "证据来源", None),
+            ("obtained_via", "获取方式", None),
+            ("is_new", "新候选",
+             lambda v: MISSING if v is None
+             else ("是" if v else "否")),
+        ])
+        if disc_rows:
+            with st.expander("A 区详情（原始字段：ID / 时间戳 / "
+                             "证据 JSON 等内部字段）"):
+                _show_rows(disc_rows)
         st.caption("龙虎榜机构榜 / 席位 / 事件流 / 板块证据状态；"
-                   "机构影子筛选不入信号链（标注）")
+                   "机构影子筛选不入信号链（标注）；机构净买入"
+                   "是发现证据，不等于买入信号")
 
     st.subheader("B 区 · 观察池筛选与校验")
     _asset_notice("pool_work", "trial_db")
     scr = _call(getattr(mt_q, "Q_SCREEN", None), _CONN) \
         if mt_q is not None else {"available": False}
+    pool_rows = []
     if not _unavailable(scr, assets=("pool_work", "trial_db")):
-        _show_rows(_rows(scr, "rows", "results"))
+        pool_rows = [dict(r) for r in _rows(scr, "rows", "results")
+                     if isinstance(r, dict)]
         _scr_in = _unwrap(scr)
+        # A 区最新发现日事件的机构净买入按 candidate_id 关联到
+        # 候选行（仅当日有事件的候选有值，其余如实缺失）；派生
+        # 展示字段只存于本页副本，不回写后端返回对象之外。
+        _inst_by_cand = {}
+        for _e in disc_rows:
+            if isinstance(_e, dict) \
+                    and _e.get("candidate_id") is not None \
+                    and _e.get("inst_net") is not None:
+                _inst_by_cand[_e["candidate_id"]] = _e["inst_net"]
+        for _r in pool_rows:
+            _r["_inst_latest"] = _inst_by_cand.get(
+                _r.get("candidate_id"))
+            _r["_type_label"] = _P04_TYPE_LABELS.get(
+                str(_r.get("opportunity_type")),
+                _p04_cell(_r.get("opportunity_type")))
+            _r["_sector_label"] = _r.get("sector") or MISSING
+            _r["_completeness"] = _p04_completeness(_r)
+            _r["_evidence"] = _p04_evidence(_r)
+            _r["_chg"] = None
+
+        def _p04_filter(label, key, field):
+            opts = sorted({_r.get(field) for _r in pool_rows
+                           if _r.get(field) is not None})
+            if not opts:
+                return None
+            return st.multiselect(label, opts, default=opts,
+                                  key=key)
+
+        _fc1, _fc2, _fc3, _fc4, _fc5 = st.columns(5)
+        with _fc1:
+            _f_type = _p04_filter("机会类型", "b_f_type",
+                                  "_type_label")
+        with _fc2:
+            _f_sector = _p04_filter("所属板块", "b_f_sector",
+                                    "_sector_label")
+        with _fc3:
+            _f_state = _p04_filter("研究状态", "b_f_state",
+                                   "display_state")
+        with _fc4:
+            _f_comp = _p04_filter("数据完整性", "b_f_comp",
+                                  "_completeness")
+        with _fc5:
+            _f_ev = _p04_filter("机构发现证据", "b_f_ev",
+                                "_evidence")
+        shown = []
+        for _r in pool_rows:
+            if _f_type is not None \
+                    and _r.get("_type_label") not in _f_type:
+                continue
+            if _f_sector is not None \
+                    and _r.get("_sector_label") not in _f_sector:
+                continue
+            if _f_state is not None \
+                    and _r.get("display_state") not in _f_state:
+                continue
+            if _f_comp is not None \
+                    and _r.get("_completeness") not in _f_comp:
+                continue
+            if _f_ev is not None \
+                    and _r.get("_evidence") not in _f_ev:
+                continue
+            shown.append(_r)
+        shown = _p04_sorted(shown)
+        st.caption("置顶与排序依据（均为候选行内真实字段）："
+                   "研究进度（研究中＞待验证＞新发现＞待备料＞"
+                   "观察中＞已归档）→ 数据日期新→旧 → 候选编号；"
+                   "机构净买入不参与排序（净买入≠买入信号）。"
+                   "筛选后 %d / 共 %d 个候选"
+                   % (len(shown), len(pool_rows)))
+        if shown:
+            st.dataframe(pd.DataFrame(_p04_frame(shown, [
+                ("chain_id", "链", None),
+                ("symbol", "代码", None),
+                ("name", "名称", None),
+                ("_type_label", "机会类型", None),
+                ("_inst_latest", "机构净买入·最新发现日（元）",
+                 _p04_money),
+                ("_sector_label", "所属板块", None),
+                ("latest_close", "最新收盘价", None),
+                ("_chg", "涨跌幅", None),
+                ("data_date", "数据日期", None),
+                ("_completeness", "完整性", None),
+                ("display_state", "研究状态", None),
+                ("decision", "研究决策", None),
+            ])), width="stretch")
+        elif pool_rows:
+            st.warning("筛选结果为空：候选数据存在（共 %d 个），"
+                       "当前筛选未匹配任何候选——与「暂无可用"
+                       "数据」不同，请调整筛选"
+                       % len(pool_rows))
+        else:
+            st.write("暂无可用数据")
         st.caption("筛选口径：%s｜运行号：%s｜数据日期：%s｜"
                    "含三重校验结果；评分 PROPOSAL（未冻结）"
-                   % (_val(_scr_in, "definition", "basis") or MISSING,
+                   % (_val(_scr_in, "definition", "basis")
+                      or MISSING,
                       _val(_scr_in, "run_id", "run_no") or MISSING,
-                      _val(_scr_in, "data_date", "asof_date", "asof")
-                      or MISSING))
+                      _val(_scr_in, "data_date", "asof_date",
+                           "asof") or MISSING))
+        st.caption("涨跌幅：观察池查询仅提供最新收盘、无前收"
+                   "对照，按规则不计算、不展示涨跌（整列缺失为"
+                   "真实状态）；缺板块不判断板块共振；趋势突破型"
+                   "与低位潜力型分别识别、评分逻辑独立，未分类"
+                   "候选不套用任一评分")
 
     st.subheader("C 区 · 候选对照条与统一草稿出口")
     res = _call(getattr(mt_q, "Q_RESEARCH", None), _CONN) \
         if mt_q is not None else {"available": False}
+    review_rows = []
     if not _unavailable(res, assets=("trial_db", "pool_work",
                                      "pilot")):
-        _show_rows(_rows(res, "rows", "candidates"))
+        review_rows = _rows(res, "rows", "candidates")
+        _res_in = _unwrap(res)
+        st.caption("正式晋升判定：%s｜%s"
+                   % (_val(_res_in, "judge_status") or MISSING,
+                      _val(_res_in, "judge_note") or MISSING))
+        st.caption("正式判定记录 %s 条｜%s｜%s"
+                   % (_p04_cell(_val(_res_in,
+                                      "formal_decisions")),
+                      _val(_res_in, "clean_semantics") or MISSING,
+                      _val(_res_in, "source_note") or MISSING))
+        _p04_show(review_rows, [
+            ("chain_id", "链", None),
+            ("candidate_id", "候选 ID", None),
+            ("verdict", "复核结论", None),
+            ("reviewer", "复核方", None),
+            ("reviewed_at", "复核时间",
+             lambda v: str(v)[:19] if v else MISSING),
+            ("discrepancies", "差异项数",
+             lambda v: MISSING if v is None
+             else (len(v) if isinstance(v, list) else v)),
+        ])
+        _pool_chains = {r.get("chain_id") for r in pool_rows
+                        if r.get("chain_id")}
+        _rev_chains = {r.get("chain_id") for r in review_rows
+                       if isinstance(r, dict) and r.get("chain_id")}
+        if _pool_chains and _rev_chains:
+            _inter = sorted(_pool_chains & _rev_chains)
+            _only_pool = sorted(_pool_chains - _rev_chains)
+            _only_rev = sorted(_rev_chains - _pool_chains)
+            st.markdown("**候选对照**：交集 %d（池内且已复核）"
+                        "｜池内未复核 %d｜复核不在池 %d"
+                        % (len(_inter), len(_only_pool),
+                           len(_only_rev)))
+            with st.expander("候选对照明细（交集 / 差集链清单）"):
+                st.write("交集：%s"
+                         % ("、".join(_inter) or "无"))
+                st.write("池内未复核：%s"
+                         % ("、".join(_only_pool) or "无"))
+                st.write("复核不在池：%s"
+                         % ("、".join(_only_rev) or "无"))
+        else:
+            st.write("候选对照：暂无可用数据（复核记录或候选池"
+                     "为空，不产出对照结论）")
         st.caption("交集/差集、链状态见上表；评分 PROPOSAL、"
                    "结论 INSUFFICIENT 如实呈现")
     _asset_notice("pilot")
-    sym = st.text_input("候选代码（生成订单草稿）", key="c_sym")
-    c_disc = st.text_input("chain 发现 ID", key="c_disc")
-    c_brief = st.text_input("chain 备料 ID", key="c_brief")
-    c_res = st.text_input("chain 研究 ID", key="c_res")
-    if st.button("生成订单草稿并跳 02 页下单票") and sym:
-        st.session_state["mt_draft"] = {
-            "symbol": sym, "account": "sim_a",
-            "chain_discovery": c_disc or None,
-            "chain_brief": c_brief or None,
-            "chain_research": c_res or None}
-        st.session_state["mt_goto"] = PAGES[1]
-        st.success("草稿已生成，已切换到 02 页下单票预填"
-                   "（请从左侧导航确认）")
+    st.markdown("**统一订单草稿出口（研究完成后）**")
+    st.caption("草稿只代表研究后的草稿输出，不代表交易批准或"
+               "实际下单；02 页下单票仍须人工核对，并受门禁与"
+               "风控约束。候选与 chain 三级 ID 由候选链路自动"
+               "填充，不接受手工填写代码与 chain ID。")
+    if pool_rows:
+        _by_chain = {}
+        for _r in pool_rows:
+            if _r.get("chain_id"):
+                _by_chain[_r["chain_id"]] = _r
+
+        def _pick_label(_cid):
+            _r = _by_chain.get(_cid) or {}
+            return "%s · %s %s（%s）" % (
+                _cid, _r.get("symbol") or MISSING,
+                _r.get("name") or MISSING,
+                _r.get("display_state") or MISSING)
+
+        sel_chain = st.selectbox(
+            "选择候选（来自 B 区观察池）", list(_by_chain),
+            format_func=_pick_label, key="c_pick")
+        sel = _by_chain.get(sel_chain) or {}
+        doss = _call(getattr(mt_q, "Q_RESEARCH", None),
+                     _CONN, sel_chain) \
+            if mt_q is not None and sel_chain \
+            else {"available": False}
+        _doss_in = _unwrap(doss) if isinstance(doss, dict) \
+            else {}
+        research_ok = isinstance(_doss_in, dict) \
+            and _doss_in.get("available") is not False \
+            and ("dossier" in _doss_in or "mf41" in _doss_in)
+        blockers = _p04_draft_blockers(sel, research_ok)
+        st.markdown("chain 三级 ID（链路自动填充，只读）："
+                    "发现链 **%s**｜备料 **%s**｜研究档案 **%s**"
+                    % (sel_chain or MISSING,
+                       str(sel.get("candidate_id"))
+                       if sel.get("candidate_id") is not None
+                       else MISSING,
+                       sel_chain if research_ok else MISSING))
+        if blockers:
+            st.warning("⚠️ 草稿生成前校验未通过：%s"
+                       % "；".join(blockers))
+        else:
+            st.success("🟢 草稿生成前校验通过：候选身份与必要"
+                       "链路关联完整（仍只是草稿，不代表批准）")
+        if st.button("生成订单草稿并跳 02 页下单票"):
+            if blockers:
+                st.error("已阻断，未生成草稿：%s"
+                         % "；".join(blockers))
+            else:
+                st.session_state["mt_draft"] = {
+                    "symbol": sel.get("symbol"),
+                    "account": "sim_a",
+                    "chain_discovery": sel_chain,
+                    "chain_brief": str(sel.get("candidate_id")),
+                    "chain_research": sel_chain}
+                st.session_state["mt_goto"] = PAGES[1]
+                st.success("草稿已生成，已切换到 02 页下单票"
+                           "预填（请从左侧导航确认）；草稿不"
+                           "代表交易批准或实际下单")
+    else:
+        st.info("暂无可用候选数据：草稿出口不可用"
+                "（不接受手工填写代码与 chain ID）")
     st.markdown("---")
     st.write("**研究链写操作（仅本页）**：建研究档案 / 记决策 / "
              "登记追踪计划——经 terminal 既有 store 能力落字")
+    st.caption("研究决策与订单草稿为两项独立操作：记决策不生成"
+               "草稿、不转交易指令；生成草稿不落研究决策。")
     chain_id = st.text_input("chain_id（如 MF-54）", key="r_chain")
     decision = st.selectbox("决策（研究性）",
                             ["watch", "drop", "continue_research"])
@@ -1557,6 +1920,7 @@ if _PAGE == PAGES[3]:
         except Exception as exc:  # noqa: BLE001
             done = "研究链写失败：%s" % exc
         st.write("研究链落字结果：%s" % (done,))
+    st.markdown("**链路追踪**")
     trace_id = st.text_input("链路追踪 ID（chain / order / 任意 ID）",
                              key="t_id")
     if trace_id:

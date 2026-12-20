@@ -15,6 +15,8 @@ paper-sim-8502-data，仓名经配置注入），Cloud 侧另设拉取
   pool_work.db / trial.db（展品以标准名落点）/
   model_trading/sim_model.db（模型交易库展品，provenance
   model 组锚定；旧世代无此文件）/
+  pilot-002611/pilot_tracking.json / validation.json /
+  dossier.json（试点档案 MF-41，未提供源时本代不含）/
   provenance.json / snapshots/pool_snapshot_v{n}.db /
   snapshots/pool_snapshot_v{n}.meta.json /
   delivery_manifest.json（清单最后写、最后推 = 提交点）
@@ -97,7 +99,7 @@ def _latest_valid_snapshot(snapshots_dir: Path):
 
 
 def assemble_bundle(runtime_dir, snapshots_dir, bundle_dir, *,
-                    generator_build=None) -> dict:
+                    generator_build=None, pilot_dir=None) -> dict:
     """从生产侧生成物组装一代 bundle 到 bundle_dir（staging）。
 
     输入：runtime_dir（pool_work.db / provenance.json /
@@ -223,6 +225,32 @@ def assemble_bundle(runtime_dir, snapshots_dir, bundle_dir, *,
     else:
         model_note = ("provenance 无 model 身份组（旧世代），"
                       "本代不含模型交易库")
+    # 试点档案（MF-41）：源由调用方经 pilot_dir 显式注入
+    # （生产侧为 paths.PILOT_DIR，即本地 goals 下试点目录），
+    # 三文件以 pilot-002611/ 落点入包——该相对路径与 Cloud
+    # 侧 cloudpull 落位后的 trial_runtime/pilot-002611/
+    # 逐字一致，消费侧 paths.PILOT_DIR 回退路径零改码命中。
+    # 未提供源或源文件缺失时本代不含试点档案、结果中如实
+    # 标注、不补造、不阻断数据交付（试点为单一展示资产，
+    # 缺失的代价是 Cloud 侧 assess_pilot 按缺失如实判
+    # SOURCE_UNAVAILABLE/MISSING，不应拖垮整代 pool/模型
+    # 交付）。
+    pilot_note = None
+    if pilot_dir is None:
+        pilot_note = "未提供试点档案源，本代不含试点档案"
+    else:
+        pilot_src = Path(pilot_dir)
+        pilot_files = ("pilot_tracking.json", "validation.json",
+                       "dossier.json")
+        missing = [n for n in pilot_files
+                   if not (pilot_src / n).exists()]
+        if missing:
+            pilot_note = ("试点档案源缺失 %s，本代不含试点档案"
+                          % "、".join(missing))
+        else:
+            for n in pilot_files:
+                put("pilot-002611/" + n, pilot_src / n)
+            pilot_note = "试点档案三文件已入包 pilot-002611/"
     manifest = {
         "manifest_version": MANIFEST_VERSION,
         "bundle_version": version,
@@ -251,6 +279,8 @@ def assemble_bundle(runtime_dir, snapshots_dir, bundle_dir, *,
         out["trial_note"] = trial_note
     if model_note:
         out["model_note"] = model_note
+    if pilot_note:
+        out["pilot_note"] = pilot_note
     return out
 
 

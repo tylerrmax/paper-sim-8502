@@ -34,3 +34,4 @@ build_info.json
 market_first/*.db
 market_first/*.db-journal
 trial_runtime/
+gen_runtime/

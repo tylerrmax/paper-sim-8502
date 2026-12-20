@@ -14,8 +14,24 @@ PROD_REPO = Path(os.environ.get(
     "MF_PROD_REPO", Path.home() / "workspace" / "paper-trading-sim"))
 PROD_POOL_DB = PROD_REPO / "market_first" / "market_first.db"
 WORKBOOK_MAP = REPO_ROOT / "config" / "workbook_map.json"
-PILOT_DIR = Path.home() / "workspace" / "goals" / \
-    "paper-trading-simulator" / "files" / "pilot-002611"
+def _resolve_pilot_dir() -> Path:
+    """试点档案目录（MF-41）解析：环境变量 MF_PILOT_DIR
+    优先；未设时优先本机绝对路径（本地现有行为）；本机
+    路径不存在时（如 Cloud）回退到仓内
+    trial_runtime/pilot-002611——与数据 bundle 落点
+    pilot-002611/ 经 cloudpull 落位后的位置逐字一致，
+    消费侧零改码命中。"""
+    env = os.environ.get("MF_PILOT_DIR")
+    if env:
+        return Path(env)
+    local = Path.home() / "workspace" / "goals" / \
+        "paper-trading-simulator" / "files" / "pilot-002611"
+    if local.exists():
+        return local
+    return REPO_ROOT / "trial_runtime" / "pilot-002611"
+
+
+PILOT_DIR = _resolve_pilot_dir()
 STAGE2_REGISTRY_DB = Path(os.environ.get(
     "MF_STAGE2_DB",
     Path.home() / "workspace" / "l2-remediation"

@@ -124,9 +124,16 @@ def discovery_center(on_date: str | None = None) -> dict:
         e["obtained_via"] = ev.get("obtained_via")
         e["is_new"] = str(e["first_seen_at"] or "")[:10] == on_date
         events.append(e)
+    total_events = work.execute(
+        "SELECT COUNT(*) n FROM discovery_events"
+    ).fetchone()["n"]
+    total_candidates = work.execute(
+        "SELECT COUNT(*) n FROM candidates").fetchone()["n"]
     return {
         "available": True,
         "date": on_date,
+        "total_events": total_events,
+        "total_candidates": total_candidates,
         "events": len(events),
         "new_candidates": sum(1 for e in events if e["is_new"]),
         "updated_candidates": sum(
@@ -247,7 +254,11 @@ def candidate_pool(opportunity_type=None, display_state=None,
         if dq_status and row["dq_status"] != dq_status:
             continue
         rows.append(row)
+    bars_asof = work.execute(
+        "SELECT MAX(date) d FROM fetched_bars").fetchone()["d"]
     return {"available": True, "asof_date": asof,
+            "events_asof": latest_event_date,
+            "bars_asof": bars_asof,
             "total": len(rows), "rows": rows,
             "states": list(POOL_STATES)}
 
@@ -399,17 +410,22 @@ def tracking_board() -> dict:
 # ------------------------------------------------------------------
 
 HOME_COUNT_DEFINITIONS = (
-    "今日新发现 = 最近一轮运行器当日摘要"
-    "（trial_daily_summary）的新增候选数；无当日摘要时"
-    "显示「—」，不以旧数充当日数",
+    "今日新发现 = 当日新增候选数：优先取最近一轮运行器"
+    "当日摘要（trial_daily_summary）；无当日摘要时回退"
+    "工作副本 discovery_events——最近发现日恰为今日时，"
+    "取该日事件中新候选数（first_seen_at 为今日，与 "
+    "04 页 A 区同源同算法），实际来源在溯源表逐项标明；"
+    "最近发现日非今日或无当日摘要时显示「—」，"
+    "不以旧数充当日数",
     "待研究候选 = 备料状态非 ready 的链数（无备料行 / "
     "unclassified / pending_evidence）",
-    "待验证候选 = 备料 ready 但无正式验证结论的链数"
+    "待验证候选 = 备料 ready 但无规则判定记录的链数"
     "（正式口径 pending_formal_validation）；与「待复核」"
     "（pending_review = 备料 ready 但未做备料复核）是两个"
     "不同指标，禁止同名混用（AUD-P4-02 拆分）；正式晋升"
     "判定 judge 未登记 approved 规则、恒为 NOT_EVALUABLE，"
-    "备料复核 clean 不等于正式验证结论",
+    "备料复核 clean 不等于正式验证通过，规则判定记录"
+    "不等于正式验证通过、也不代表策略有效",
     "重点候选排序仅为展示顺序（备料状态 → PROPOSAL 评分"
     " → 同类排名），不改变候选资格；评分均为 PROPOSAL "
     "研究方案（未冻结）",
@@ -529,7 +545,7 @@ def home_overview(today: str | None = None) -> dict:
         today_new = summary["new_candidates"]
         today_events = summary["events_today"]
 
-    # ---- 备料 / 复核 / 正式结论（现态计数与重点候选共用） --
+    # ---- 备料 / 复核 / 规则判定记录（现态计数与重点候选共用） --
     asof = None
     try:
         asof = work.execute(
@@ -585,6 +601,18 @@ def home_overview(today: str | None = None) -> dict:
     dc = discovery_center()
     bars_date = work.execute(
         "SELECT MAX(date) d FROM fetched_bars").fetchone()["d"]
+    # 今日计数回退（D2-UI-02）：当日摘要缺失（生产试用库
+    # trial_daily_summary 为空、正式发现例程不写该表）时，
+    # 若最近发现日恰为今日，按 discovery_center 同源口径
+    # 取当日新候选/事件数并在溯源表标明实际来源；最近
+    # 发现日非今日仍保持缺失，不以旧数充当日数。
+    today_source = ("trial_daily_summary"
+                    if today_new is not None else None)
+    if today_new is None and dc.get("available") \
+            and dc.get("date") == today:
+        today_new = dc["new_candidates"]
+        today_events = dc["events"]
+        today_source = "pool_work_discovery_events"
     sector_counts: dict = {}
     sector_unknown = 0
     for cand in candidates:
@@ -844,20 +872,51 @@ def home_overview(today: str | None = None) -> dict:
     traceability = [
         {"key": "today_new", "label": "今日新发现",
          "value": today_new,
-         "source": "试用库 trial_daily_summary",
-         "query": "run_date = %s 的当日摘要 new_candidates"
-                  % today,
-         "data_date": summary["run_date"] if summary else None,
+         "source": ("工作副本 discovery_events / candidates"
+                    if today_source ==
+                    "pool_work_discovery_events"
+                    else "试用库 trial_daily_summary"),
+         "query": ("date(discovered_at) = %s 的事件中 "
+                   "first_seen_at 为今日的新候选数（当日"
+                   "摘要缺失时的同源回退，D2-UI-02）" % today
+                   if today_source ==
+                   "pool_work_discovery_events"
+                   else "run_date = %s 的当日摘要 "
+                        "new_candidates" % today),
+         "data_date": (summary["run_date"] if summary
+                       else (today if today_source else None)),
          "definition": HOME_COUNT_DEFINITIONS[0],
          "queried_at": queried_at},
         {"key": "today_events", "label": "今日发现事件",
          "value": today_events,
-         "source": "试用库 trial_daily_summary",
-         "query": "run_date = %s 的当日摘要 events_today"
-                  % today,
-         "data_date": summary["run_date"] if summary else None,
-         "definition": "当日摘要口径（发现事件数，与新增"
-                       "候选不同口径、不可相加）",
+         "source": ("工作副本 discovery_events"
+                    if today_source ==
+                    "pool_work_discovery_events"
+                    else "试用库 trial_daily_summary"),
+         "query": ("date(discovered_at) = %s 的事件数"
+                   "（当日摘要缺失时的同源回退，D2-UI-02）"
+                   % today
+                   if today_source ==
+                   "pool_work_discovery_events"
+                   else "run_date = %s 的当日摘要 "
+                        "events_today" % today),
+         "data_date": (summary["run_date"] if summary
+                       else (today if today_source else None)),
+         "definition": "当日发现事件数（与新增候选不同"
+                       "口径、不可相加）；来源与今日新发现"
+                       "同一绑定（摘要优先、缺失时同源回退）",
+         "queried_at": queried_at},
+        {"key": "formal_decided", "label": "已有规则判定记录",
+         "value": len(formal_decided),
+         "source": "工作副本 validation_decisions",
+         "query": "validation_decisions 去重 candidate_id 数",
+         "data_date": asof,
+         "definition": "候选总数 = 待研究 + 待验证（正式"
+                       "口径）+ 已有规则判定记录，三者互斥、"
+                       "合计可复算（D2-UI-02）；规则判定记录"
+                       "不等于正式验证通过，也不代表策略"
+                       "有效（正式 Forward 样本仍为 0）；"
+                       "待复核为另一重叠口径、不入此合计",
          "queried_at": queried_at},
         {"key": "pending_research", "label": "待研究候选",
          "value": pending_research,
@@ -871,7 +930,7 @@ def home_overview(today: str | None = None) -> dict:
          "value": pending_formal_validation,
          "source": "工作副本 pool_briefs / "
                    "validation_decisions",
-         "query": "asof=%s 备料 ready 且无正式验证结论"
+         "query": "asof=%s 备料 ready 且无规则判定记录"
                   "的链数" % asof,
          "data_date": asof,
          "definition": HOME_COUNT_DEFINITIONS[2],
@@ -930,6 +989,7 @@ def home_overview(today: str | None = None) -> dict:
             "pending_formal_validation":
                 pending_formal_validation,
             "pending_review": pending_review,
+            "formal_decided": len(formal_decided),
             "total_chains": total_chains,
             "judge_status": "NOT_EVALUABLE",
         },
@@ -1348,3 +1408,646 @@ def _chain_view_mf41() -> dict:
             "steps": steps,
             "note": "试点独立链：只证链路、不入正式 "
                     "Forward 统计（n=1）"}
+
+
+# ------------------------------------------------------------------
+# 判断层 J1：执行参考清单分层派生（mf-tier-1.0 冻结口径，只读）
+#
+# 语义（用户 2026-12-07 22:52 定版）：8502 的职责链是真实数据
+# 接入 → 审核 → 通过验证 → 交付于交易员；清单成员 = 「已通过
+# 8502 审核验证、可交付交易员执行」的集合。T+20 回写与窗口
+# 统计只是交付前的资格验证，不是收益实现；本函数产出的文案
+# 不使用「已完成交易 / 已实现收益」表述，真实执行与结果只
+# 发生在券商与 Excel 执行表。
+#
+# 纪律：
+# - 判定由既有链落字，本函数只做只读派生：成员资格以落字的
+#   mf-tier-1.0 判定记录（validation_decisions 中 rule_id=
+#   mf-tier、rule_version=1.0、decision=passed）为准；派生
+#   事实（四项资格与失效四项）独立复算，两者不一致时不入
+#   清单并产出告警（warnings），绝不静默取舍；
+# - 过滤器只用冻结资格（四项 AND＋三指标＋失效未触发），
+#   无配额、无降格补入、无候补行；
+# - 隔离链数据（P6 隔离库、试点档案文件）不在本函数数据源
+#   内（冻结件 D9：未经 B 轨审计核对不计入正式判定）；
+# - 验证状态标记由真实状态驱动：成员 =「可执行参考」，其余
+#   一律「未验证」并给出卡点级别与原因；取数失败显缺失。
+# ------------------------------------------------------------------
+
+TIER_CALIBER = "mf-tier-1.0"
+_TIER_RULE_ID = "mf-tier"
+_TIER_RULE_VERSION = "1.0"
+_JUDGE_RULE_ID = "mf-judge"
+_TIER_EXPIRY_TRADING_DAYS = 10
+_TIER_DRAWDOWN_LIMIT = -10.0
+
+TIER_LEVEL_NAMES = {1: "一级·发现", 2: "二级·研究链",
+                    3: "三级·期满验证", 4: "四级·达标判定"}
+
+TIER_MARK_MEMBER = "可执行参考（已通过验证·可交付执行）"
+TIER_MARK_UNVERIFIED = "未验证"
+TIER_MARK_UNKNOWN = "状态未知（按未验证处理）"
+
+_T20_FIELDS = (("stock_close", "实际价"),
+               ("benchmark_close", "基准价"),
+               ("excess_ret_pct", "超额"),
+               ("max_adverse_pct", "窗口最大回撤"))
+
+
+def _tier_caliber_of(rec) -> str | None:
+    """判定记录的口径版本号：mf-tier 记录返回其版本串
+    （现行 = mf-tier-1.0），非 mf-tier 记录返回 None。"""
+    rv = rec.get("rule_version")
+    if rv == TIER_CALIBER:
+        return TIER_CALIBER
+    if rec.get("rule_id") == _TIER_RULE_ID and rv:
+        return "%s-%s" % (_TIER_RULE_ID, rv)
+    return None
+
+
+def _trading_days_between(start_iso, end_iso) -> int:
+    """(start, end] 区间内的交易日数（SH 日历）；任一缺失
+    或 end <= start 返回 0。上限保护 400 天。"""
+    if not start_iso or not end_iso or end_iso <= start_iso:
+        return 0
+    try:
+        from market_first import calendar as _cal
+        d = date.fromisoformat(start_iso) + timedelta(days=1)
+        end = date.fromisoformat(end_iso)
+        n = 0
+        while d <= end and n <= 400:
+            if _cal.is_trading_day("SH", d.isoformat()):
+                n += 1
+            d += timedelta(days=1)
+        return n
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def tier_ladder() -> dict:
+    """执行参考清单的四级收敛派生（只读）。
+
+    一级·发现（L0）→ 二级·研究链（Q1）→ 三级·期满验证
+    （Q2）→ 四级·达标判定（Q3 三指标＋Q4＋失效四项＋判定
+    记录）。逐候选给出到达级别、剔除原因码与人话注、验证
+    状态标记；成员行附三指标与锚距（均由落字事实复算，
+    呈现不重算口径、不改数值）。"""
+    work = _ro(paths.work_db_path())
+    if work is None:
+        return {"available": False,
+                "reason": "试用运行器尚未运行（无工作副本）"}
+
+    # ---- 备料 / 复核（HRV 最新 asof，与 candidate_pool 同源） --
+    asof = None
+    try:
+        asof = work.execute(
+            "SELECT MAX(asof_date) d FROM pool_briefs"
+        ).fetchone()["d"]
+    except sqlite3.OperationalError:
+        asof = None
+    briefs, reviews = {}, {}
+    if asof:
+        from market_first import brief_review as _review
+        from market_first import briefs as _briefs
+        wconn = sqlite3.connect(
+            "file:%s?mode=ro" % paths.work_db_path(), uri=True)
+        wconn.row_factory = sqlite3.Row
+        for b in _briefs.get_briefs(wconn, asof_date=asof,
+                                    view="HRV"):
+            briefs[b["candidate_id"]] = b
+        for r in _review.get_reviews(wconn, asof_date=asof,
+                                     view="HRV"):
+            reviews[r["candidate_id"]] = r
+        wconn.close()
+
+    events_n = {}
+    first_event = {}
+    board_days = {}
+    last_board = {}
+    for r in work.execute(
+            "SELECT candidate_id, COUNT(*) n,"
+            " MIN(date(discovered_at)) d,"
+            " COUNT(DISTINCT date(discovered_at)) days,"
+            " MAX(date(discovered_at)) last_d"
+            " FROM discovery_events GROUP BY candidate_id"):
+        events_n[r["candidate_id"]] = r["n"]
+        first_event[r["candidate_id"]] = r["d"]
+        board_days[r["candidate_id"]] = r["days"]
+        last_board[r["candidate_id"]] = r["last_d"]
+    # 机构累计净买入（背景证据，非资格条件；用户 2026-12-07
+    # 22:58 裁定：多日追踪先做呈现、不作资格输入）：由事件
+    # evidence_json 的 inst_net 逐条求和，口径与
+    # discovery_center 的 inst_net 提取一致（单一来源
+    # inst_lhb_live）；无 inst_net 的事件不计入，全部缺失
+    # 时为 None（显缺失、不填 0）。
+    inst_total = {}
+    for r in work.execute(
+            "SELECT candidate_id, evidence_json"
+            " FROM discovery_events"):
+        v = _parse(r["evidence_json"], {}).get("inst_net")
+        if isinstance(v, (int, float)):
+            inst_total[r["candidate_id"]] = \
+                inst_total.get(r["candidate_id"], 0.0) + v
+    bars_latest = {}
+    for r in work.execute(
+            "SELECT symbol, MAX(date) d FROM fetched_bars"
+            " GROUP BY symbol"):
+        bars_latest[r["symbol"]] = r["d"]
+    latest_close = {}
+    for sym, d in bars_latest.items():
+        r = work.execute(
+            "SELECT close FROM fetched_bars WHERE symbol = ?"
+            " AND date = ?", (sym, d)).fetchone()
+        latest_close[sym] = r["close"] if r else None
+    bars_max = work.execute(
+        "SELECT MAX(date) d FROM fetched_bars").fetchone()["d"]
+    events_max = work.execute(
+        "SELECT MAX(date(discovered_at)) d"
+        " FROM discovery_events").fetchone()["d"]
+    data_asof = max([d for d in (bars_max, events_max) if d],
+                    default=None)
+
+    # ---- 判定记录与 judge 登记（Q4 事实） --------------------
+    decisions_all = []
+    try:
+        decisions_all = [dict(r) for r in work.execute(
+            "SELECT * FROM validation_decisions ORDER BY id")]
+    except sqlite3.OperationalError:
+        decisions_all = []
+    dec_by_cand = {}
+    for d in decisions_all:
+        dec_by_cand.setdefault(d["candidate_id"], []).append(d)
+    judge_registered = False
+    try:
+        r = work.execute(
+            "SELECT COUNT(*) n FROM rule_registry"
+            " WHERE rule_id = ? AND status = 'approved'",
+            (_JUDGE_RULE_ID,)).fetchone()
+        judge_registered = bool(r and r["n"])
+    except sqlite3.OperationalError:
+        judge_registered = False
+    forward_samples = None
+    try:
+        forward_samples = work.execute(
+            "SELECT COUNT(*) n FROM validation_samples"
+        ).fetchone()["n"]
+    except sqlite3.OperationalError:
+        forward_samples = None
+    formal_reviews = 0
+    try:
+        formal_reviews = work.execute(
+            "SELECT COUNT(DISTINCT candidate_id) n"
+            " FROM brief_review_records"
+            " WHERE view = 'LIVE' AND verdict = 'clean'"
+        ).fetchone()["n"]
+    except sqlite3.OperationalError:
+        formal_reviews = 0
+
+    # ---- 试用侧：研究档案 / 追踪 / 研究决策（只读直查） ------
+    archives = {}
+    tracking = {}
+    research_decisions = {}
+    trial = _ro(paths.trial_db_path())
+    if trial is not None:
+        try:
+            for r in trial.execute("SELECT * FROM trial_archives"):
+                row = dict(r)
+                data = None
+                try:
+                    data = json.loads(Path(
+                        row["dossier_path"]).read_text(
+                        encoding="utf-8"))
+                except (OSError, ValueError, TypeError):
+                    data = None
+                comp = _evidence_completeness(data) \
+                    if isinstance(data, dict) else None
+                archives[row["chain_id"]] = {
+                    "valid": isinstance(data, dict)
+                    and bool(row.get("content_sha256")),
+                    "complete": bool(
+                        comp and comp["present"] == comp["total"]),
+                }
+        except sqlite3.OperationalError:
+            archives = {}
+        try:
+            for t in trial.execute(
+                    "SELECT * FROM trial_tracking"
+                    " ORDER BY created_at"):
+                t = dict(t)
+                pts = {}
+                for p in trial.execute(
+                        "SELECT * FROM trial_tracking_points"
+                        " WHERE tracking_id = ? ORDER BY point",
+                        (t["id"],)):
+                    pts[p["point"]] = dict(p)
+                t["points"] = pts
+                tracking[t["chain_id"]] = t
+        except sqlite3.OperationalError:
+            tracking = {}
+        try:
+            for r in trial.execute(
+                    "SELECT * FROM trial_decisions"
+                    " ORDER BY chain_id, version ASC"):
+                research_decisions[r["chain_id"]] = r["decision"]
+        except sqlite3.OperationalError:
+            research_decisions = {}
+
+    candidates = [dict(r) for r in work.execute(
+        "SELECT * FROM candidates ORDER BY id")]
+
+    def _window_anchor_broken(symbol, anchor_date, due_date,
+                              anchor_close):
+        """Q3 锚点未破（窗口内任一收盘不破锚，收盘口径）：
+        返回 (broken, verifiable)。窗口无 bars 可核时
+        verifiable=False（无据不得按过处理）。"""
+        if not anchor_date or not due_date \
+                or anchor_close is None:
+            return False, False
+        rows = work.execute(
+            "SELECT MIN(close) m FROM fetched_bars"
+            " WHERE symbol = ? AND date > ? AND date <= ?",
+            (symbol, anchor_date, due_date)).fetchone()
+        if rows is None or rows["m"] is None:
+            return False, False
+        return rows["m"] < anchor_close, True
+
+    entries = []
+    warnings = []
+    members = []
+    for cand in candidates:
+        cid = cand["id"]
+        chain_id = "MF-%d" % cid
+        symbol = cand["symbol"]
+        brief = briefs.get(cid)
+        review = reviews.get(cid)
+        # 复核明细（J1 待补 T-3）：逐项证据随候选条目与清单
+        # 成员 refs 一并带出，供页面展开呈现；只读派生，
+        # 不参与任何级别过滤与成员判定。
+        review_detail = None
+        if review is not None:
+            review_detail = {
+                "verdict": review.get("verdict"),
+                "reviewer": review.get("reviewer"),
+                "reviewed_at": review.get("reviewed_at"),
+                "asof_date": review.get("asof_date"),
+                "items": _parse(review.get("items_json"), []),
+                "discrepancies": _parse(
+                    review.get("discrepancies_json"), []),
+            }
+        arch = archives.get(chain_id)
+        track = tracking.get(chain_id)
+        recs = dec_by_cand.get(cid, [])
+        tier_recs = [d for d in recs
+                     if _tier_caliber_of(d) is not None]
+        tier_pass = next(
+            (d for d in tier_recs
+             if _tier_caliber_of(d) == TIER_CALIBER
+             and d.get("decision") == "passed"), None)
+        old_caliber_pass = next(
+            (d for d in tier_recs
+             if _tier_caliber_of(d) != TIER_CALIBER
+             and d.get("decision") == "passed"), None)
+
+        rejection = None
+
+        def _rej(level, code, note):
+            return {"level": level, "code": code, "note": note}
+
+        level_passed = 0
+        # 一级·发现
+        if events_n.get(cid, 0) < 1:
+            rejection = _rej(1, "no_discovery_event",
+                             "无发现事件落字")
+        else:
+            level_passed = 1
+        # 二级·研究链（Q1）
+        t20 = None
+        if rejection is None:
+            if brief is None:
+                rejection = _rej(2, "prep_not_ready",
+                                 "无备料记录")
+            elif brief.get("status") != "ready":
+                rejection = _rej(
+                    2, "prep_not_ready",
+                    "备料状态 %s（非 ready）"
+                    % brief.get("status"))
+            elif brief.get("dq_status") != "VALID":
+                rejection = _rej(
+                    2, "dq_not_valid",
+                    "数据质量状态 %s（非 VALID）"
+                    % brief.get("dq_status"))
+            elif brief.get("coverage_status") != "FULL":
+                rejection = _rej(
+                    2, "coverage_not_full",
+                    "覆盖状态 %s（非 FULL）"
+                    % brief.get("coverage_status"))
+            elif brief.get("opportunity_type") in (
+                    None, "", "unclassified"):
+                rejection = _rej(2, "classification_missing",
+                                 "分类未落字")
+            elif arch is None or not arch["valid"]:
+                rejection = _rej(2, "no_dossier",
+                                 "无研究档案（或档案版本无效）")
+            elif review is None:
+                rejection = _rej(2, "review_not_clean",
+                                 "无复核记录")
+            elif review.get("verdict") != "clean":
+                rejection = _rej(
+                    2, "review_not_clean",
+                    "复核结论 %s（非 clean）"
+                    % review.get("verdict"))
+            else:
+                level_passed = 2
+        # 三级·期满验证（Q2：T+20 回写四项全落字）
+        if rejection is None:
+            if track is None:
+                rejection = _rej(3, "tracking_not_registered",
+                                 "未登记追踪")
+            else:
+                t20 = track["points"].get("T+20")
+                if t20 is None or t20.get("status") != "completed":
+                    rejection = _rej(
+                        3, "t20_not_due",
+                        "T+20 未回写（到期 %s，状态 %s）"
+                        % ((t20 or {}).get("due_date")
+                           or "—缺失—",
+                           (t20 or {}).get("status")
+                           or "无点位"))
+                else:
+                    missing_keys = [k for k, _ in _T20_FIELDS
+                                    if t20.get(k) is None]
+                    missing = [label for k, label in _T20_FIELDS
+                               if t20.get(k) is None]
+                    if t20.get("due_date") is None:
+                        missing_keys.append("due_date")
+                        missing.append("到期日")
+                    if missing:
+                        rejection = _rej(
+                            3, "writeback_incomplete:%s"
+                            % missing_keys[0],
+                            "T+20 回写缺 %s" % "、".join(missing))
+                    else:
+                        level_passed = 3
+        # 四级·达标判定（Q3 三指标 → 失效四项 → 判定记录）
+        derived_qualified = False
+        member = False
+        metrics = None
+        invalid_state = None
+        if rejection is None:
+            anchor_close = track.get("anchor_close")
+            anchor_date = track.get("anchor_date")
+            due = t20.get("due_date")
+            excess = t20.get("excess_ret_pct")
+            adverse = t20.get("max_adverse_pct")
+            broken, verifiable = _window_anchor_broken(
+                symbol, anchor_date, due, anchor_close)
+            metrics = {"excess_pct": excess,
+                       "max_drawdown_pct": adverse,
+                       "anchor_broken": broken if verifiable
+                       else None}
+            if excess is None or excess <= 0:
+                rejection = _rej(
+                    4, "excess_not_positive",
+                    "超额 %s（须 > 0）"
+                    % ("—缺失—" if excess is None
+                       else "%+.2f%%" % excess))
+            elif not verifiable:
+                rejection = _rej(
+                    4, "anchor_broken",
+                    "窗口内无行情可核，锚点未破无据（按未过处理）")
+            elif broken:
+                rejection = _rej(
+                    4, "anchor_broken",
+                    "窗口内收盘曾跌破锚点价 %s" % anchor_close)
+            elif adverse is None or adverse < _TIER_DRAWDOWN_LIMIT:
+                rejection = _rej(
+                    4, "drawdown_beyond_10pct",
+                    "窗口最大回撤 %s（须 ≥ −10%%）"
+                    % ("—缺失—" if adverse is None
+                       else "%.2f%%" % adverse))
+            else:
+                # 失效四项（冻结件 §5）
+                last_close = latest_close.get(symbol)
+                # 刷新证据只认追踪回写与判定记录：备料复核
+                # （HRV）随 asof 机械再生，不作刷新证据，
+                # 否则数据过期永不触发
+                refresh_dates = [str(t20.get("filled_at"))[:10]]
+                refresh_dates += [
+                    str(d.get("created_at"))[:10]
+                    for d in recs if d.get("created_at")]
+                last_refresh = max(
+                    [d for d in refresh_dates if d]
+                    + [due])
+                expiry_days = _trading_days_between(
+                    last_refresh, data_asof)
+                invalid_state = {
+                    "anchor": ("已破" if (
+                        last_close is not None
+                        and anchor_close is not None
+                        and last_close < anchor_close)
+                        else "未破"),
+                    "data": "距最近刷新 %d 个交易日（上限 %d）"
+                            % (expiry_days,
+                               _TIER_EXPIRY_TRADING_DAYS),
+                    "caliber": "%s 现行" % TIER_CALIBER,
+                    "archived": ("是" if research_decisions.get(
+                        chain_id) == "drop" else "否"),
+                }
+                if research_decisions.get(chain_id) == "drop":
+                    rejection = _rej(
+                        4, "invalidated:archived",
+                        "候选已被研究决策归档（drop）")
+                elif old_caliber_pass is not None:
+                    rejection = _rej(
+                        4, "invalidated:caliber_changed",
+                        "达标判定记录口径为 %s，已被 %s 取代"
+                        % (_tier_caliber_of(old_caliber_pass),
+                           TIER_CALIBER))
+                elif expiry_days > _TIER_EXPIRY_TRADING_DAYS:
+                    rejection = _rej(
+                        4, "invalidated:data_expired",
+                        "期满后 %d 个交易日未刷新追踪/复核"
+                        "（上限 %d）"
+                        % (expiry_days, _TIER_EXPIRY_TRADING_DAYS))
+                elif invalid_state["anchor"] == "已破":
+                    rejection = _rej(
+                        4, "invalidated:anchor_broken",
+                        "最新收盘 %s 已跌破锚点价 %s"
+                        % (last_close, anchor_close))
+                elif not judge_registered:
+                    rejection = _rej(
+                        4, "no_candidate_decision",
+                        "Q4 不可评估：mf-judge-1.0 未在注册表"
+                        "登记 approved")
+                else:
+                    derived_qualified = True
+                    if tier_pass is None:
+                        if tier_recs:
+                            rejection = _rej(
+                                4, "no_candidate_decision",
+                                "已有 mf-tier 判定记录但未达标"
+                                "（%s）" % tier_recs[-1].get(
+                                    "decision"))
+                        elif recs:
+                            rejection = _rej(
+                                4, "no_candidate_decision",
+                                "已有候选级判定记录但未达标"
+                                "（%s：%s）"
+                                % (recs[-1].get("decision"),
+                                   recs[-1].get("basis")))
+                        else:
+                            rejection = _rej(
+                                4, "no_candidate_decision",
+                                "无候选级判定记录落字")
+                    else:
+                        level_passed = 4
+                        member = True
+        if tier_pass is not None and not member:
+            warnings.append({
+                "chain_id": chain_id,
+                "detail": "判定记录已落字 passed（mf-tier-1.0）"
+                          "但事实链未达标（%s），以事实为准、"
+                          "未入清单"
+                          % (rejection["code"] if rejection
+                             else "未知")})
+        if derived_qualified and tier_pass is None:
+            warnings.append({
+                "chain_id": chain_id,
+                "detail": "派生事实已达标但 mf-tier-1.0 判定"
+                          "记录未落字，以判定记录为准、未入"
+                          "清单"})
+        if member:
+            last_close = latest_close.get(symbol)
+            anchor_close = track.get("anchor_close")
+            dist = None
+            if last_close is not None and anchor_close:
+                dist = round(
+                    100.0 * (last_close / anchor_close - 1.0), 2)
+            members.append({
+                "chain_id": chain_id, "candidate_id": cid,
+                "symbol": symbol, "name": cand["name"],
+                "qualifications": {"Q1": "达标", "Q2": "达标",
+                                   "Q3": "达标", "Q4": "达标"},
+                "metrics": metrics,
+                "anchor": {"price": anchor_close,
+                           "date": track.get("anchor_date")},
+                "latest_close": last_close,
+                "anchor_distance_pct": dist,
+                "invalidation": invalid_state,
+                "dates": {
+                    "discovered": first_event.get(cid),
+                    "t20_due": t20.get("due_date"),
+                    "decided": str(
+                        tier_pass.get("created_at"))[:10]},
+                "refs": {"dossier": chain_id,
+                         "review": (review or {}).get(
+                             "chain_id"),
+                         "review_detail": review_detail,
+                         "tracking": chain_id,
+                         "decision_id": tier_pass.get("id")},
+                "tracking_facts": {
+                    "board_days": board_days.get(cid),
+                    "inst_net_total": inst_total.get(cid),
+                    "last_board_date": last_board.get(cid)},
+                "_sort": (t20.get("due_date") or "", cid),
+            })
+        if member:
+            mark_label = TIER_MARK_MEMBER
+            mark_detail = "四项资格全过且判定记录已落字（%s）" \
+                          % TIER_CALIBER
+        elif rejection is not None:
+            mark_label = TIER_MARK_UNVERIFIED
+            mark_detail = "%s未过：%s" % (
+                TIER_LEVEL_NAMES[rejection["level"]],
+                rejection["note"])
+        else:
+            mark_label = TIER_MARK_UNKNOWN
+            mark_detail = "无剔除原因可考（按未验证处理）"
+        entries.append({
+            "candidate_id": cid, "chain_id": chain_id,
+            "symbol": symbol, "name": cand["name"],
+            "level_passed": level_passed,
+            "member": member,
+            "derived_qualified": derived_qualified,
+            "rejection": rejection,
+            "mark_label": mark_label,
+            "mark_detail": mark_detail,
+            "review": review_detail,
+            "tracking_facts": {
+                "board_days": board_days.get(cid),
+                "inst_net_total": inst_total.get(cid),
+                "last_board_date": last_board.get(cid)},
+        })
+
+    members.sort(key=lambda m: m["_sort"])
+    for m in members:
+        m.pop("_sort", None)
+    counts = {
+        "total_candidates": len(candidates),
+        "discovered": sum(1 for e in entries
+                          if e["level_passed"] >= 1),
+        "research_complete": sum(1 for e in entries
+                                 if e["level_passed"] >= 2),
+        "matured": sum(1 for e in entries
+                       if e["level_passed"] >= 3),
+        "qualified_derived": sum(1 for e in entries
+                                 if e["derived_qualified"]),
+        "members": len(members),
+    }
+    completion = {
+        "valid_prep": sum(
+            1 for b in briefs.values()
+            if b.get("status") == "ready"
+            and b.get("dq_status") == "VALID"
+            and b.get("coverage_status") == "FULL"),
+        "complete_dossiers": sum(
+            1 for ch, a in archives.items()
+            if a["complete"] and ch in {
+                e["chain_id"] for e in entries}),
+        "formal_reviews": formal_reviews,
+        "t20_writeback_done": counts["matured"],
+        "all_qualified": counts["qualified_derived"],
+        "in_decision_view": counts["members"],
+    }
+    pilot_note = None
+    try:
+        entry41 = mf41.mf41_entry()
+    except Exception:  # noqa: BLE001
+        entry41 = None
+    if entry41 is not None:
+        nxt = next((c for c in entry41.get("checkpoints", [])
+                    if c.get("status") != "completed"), None)
+        if nxt is not None:
+            pilot_note = {
+                "chain_id": entry41.get("chain_id"),
+                "point": nxt.get("point"),
+                "due": nxt.get("due"),
+                "note": "隔离链（试点），计入正式判定须经"
+                        " B 轨审计核对（D9），本清单未计入"}
+    return {
+        "available": True,
+        "caliber": TIER_CALIBER,
+        "data_dates": {"events": events_max,
+                       "briefs_asof": asof,
+                       "bars": bars_max},
+        "judge_registered": judge_registered,
+        "forward_samples": forward_samples,
+        "counts": counts,
+        "completion": completion,
+        "members": members,
+        "candidates": entries,
+        "warnings": warnings,
+        "pilot_note": pilot_note,
+        "notes": [
+            "清单成员以落字的 mf-tier-1.0 判定记录为准，"
+            "派生事实独立复算；两者不一致时不入清单并告警",
+            "四级计数为同一候选集的逐级子集、可复算；与"
+            "事件数 / Forward 样本数为不同口径，不可相加",
+            "隔离链（MF-41 等）数据不在本派生数据源内，"
+            "未经 B 轨审计核对不计入（D9）",
+            "机构多日追踪三字段（累计上榜天数 / 机构累计净"
+            "买入 / 最近上榜日期）为背景证据、非资格条件"
+            "（2026-12-07 22:58 裁定）：只呈现、不参与任何"
+            "级别过滤与成员判定",
+        ],
+    }

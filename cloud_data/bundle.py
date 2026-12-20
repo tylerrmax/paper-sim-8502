@@ -13,6 +13,8 @@ paper-sim-8502-data，仓名经配置注入），Cloud 侧另设拉取
 
 布局（bundle 目录 = 交付落点的 trial_runtime 镜像）：
   pool_work.db / trial.db（展品以标准名落点）/
+  model_trading/sim_model.db（模型交易库展品，provenance
+  model 组锚定；旧世代无此文件）/
   provenance.json / snapshots/pool_snapshot_v{n}.db /
   snapshots/pool_snapshot_v{n}.meta.json /
   delivery_manifest.json（清单最后写、最后推 = 提交点）
@@ -194,6 +196,33 @@ def assemble_bundle(runtime_dir, snapshots_dir, bundle_dir, *,
     else:
         trial_note = ("provenance 无 trial 身份字段（v1 世代），"
                       "trial.db 身份以本清单 SHA 为唯一锚")
+    # 模型交易库展品（provenance model 组）：声明了身份锚
+    # 时展品必须在位且逐字节一致，以标准落点名
+    # model_trading/sim_model.db 入包——该相对路径与
+    # Cloud 侧默认落点（trial_runtime/model_trading/
+    # sim_model.db = modeltrading.db.TRIAL_DB）逐字一致，
+    # 拉取层按清单通用落位、消费侧零改码命中；未声明
+    # （旧世代 provenance）则本代不含模型库，结果中如实
+    # 标注、不补造。
+    model_note = None
+    if prov.get("model_sha256") is not None:
+        model_src = runtime_dir / (prov.get("model_file")
+                                   or "model_exhibit.db")
+        if not model_src.exists():
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+            return fail("provenance 声明 model 展品但运行时"
+                        "目录缺失 %s，拒绝组装"
+                        % model_src.name)
+        put("model_trading/sim_model.db", model_src)
+        if copied["model_trading/sim_model.db"]["sha256"] != \
+                prov["model_sha256"]:
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+            return fail("落点 model_trading/sim_model.db SHA "
+                        "与 provenance model 组不一致，身份链"
+                        "断裂，拒绝组装")
+    else:
+        model_note = ("provenance 无 model 身份组（旧世代），"
+                      "本代不含模型交易库")
     manifest = {
         "manifest_version": MANIFEST_VERSION,
         "bundle_version": version,
@@ -220,6 +249,8 @@ def assemble_bundle(runtime_dir, snapshots_dir, bundle_dir, *,
            "manifest": manifest}
     if trial_note:
         out["trial_note"] = trial_note
+    if model_note:
+        out["model_note"] = model_note
     return out
 
 
@@ -366,6 +397,17 @@ def verify_bundle(bundle_dir, *, strict_freshness=True,
             elif sha256_file(t) != prov["trial_sha256"]:
                 bad.append("trial.db SHA 与 provenance trial "
                            "组不一致")
+        if prov.get("model_sha256") is not None:
+            mp = bundle_dir / "model_trading" / "sim_model.db"
+            if not mp.exists():
+                bad.append("provenance 声明 model 展品但 bundle "
+                           "内 model_trading/sim_model.db 缺失")
+            elif sha256_file(mp) != prov["model_sha256"]:
+                bad.append("model_trading/sim_model.db SHA 与 "
+                           "provenance model 组不一致")
+        elif "model_trading/sim_model.db" in files:
+            bad.append("清单含 model_trading/sim_model.db 但 "
+                       "provenance 无 model 身份组锚定")
     if meta is not None:
         if meta.get("version") != version:
             bad.append("meta.version=%r ≠ 清单 %r"
@@ -396,6 +438,11 @@ def verify_bundle(bundle_dir, *, strict_freshness=True,
         today=today)
     tr_status = datastate.assess_trial_db(
         bundle_dir / "trial.db", thresholds=thresholds, now=now)
+    model_path = bundle_dir / "model_trading" / "sim_model.db"
+    md_status = None
+    if model_path.exists():
+        md_status = datastate.assess_model_db(
+            model_path, thresholds=thresholds, today=today)
     fresh_bad = []
     if pw_status.state != datastate.READY:
         fresh_bad.append("pool_work 判定 %s（%s）"
@@ -408,6 +455,16 @@ def verify_bundle(bundle_dir, *, strict_freshness=True,
     if tr_status.state == datastate.STALE:
         detail += ("（trial 过期为呈现口径，不阻断 pool 交付，"
                      "见模块文档）")
+    if md_status is not None and \
+            md_status.state not in (datastate.READY,
+                                    datastate.STALE):
+        fresh_bad.append("模型库判定 %s（%s）"
+                         % (md_status.state, md_status.detail))
+    if md_status is not None:
+        detail += "，model=%s" % md_status.state
+        if md_status.state == datastate.STALE:
+            detail += ("（模型库过期为呈现口径，不阻断 pool "
+                       "交付，口径同 trial）")
     checks["freshness"] = {
         "ok": not fresh_bad,
         "detail": "；".join(fresh_bad) if fresh_bad else detail}
@@ -459,6 +516,70 @@ class LocalDirTransport:
         return True
 
 
+def _github_get_bytes(api, repo, rel, branch):
+    """经 Contents + Git Blobs API 取远端文件全字节。
+
+    api 为 sync.api 兼容可调用对象：api(method, path) ->
+    dict（JSON 已解析），失败抛异常。
+
+    Contents API 对 >1 MB 的文件不返回 content（返回
+    encoding="none"、content 为空）——2026-12-07 d2 推送
+    实测：8,245,248 字节的 pool_work.db PUT 实际成功，
+    读回却只能读到空字节，SHA 必然不符、推送误报 FAILED。
+    故 content 缺失/为空时，按 Contents 元数据给出的 blob
+    sha 改走 Git Blobs API 取全量 base64 内容（GitHub 对
+    1 MB–100 MB 文件的官方取回路径）。
+
+    fail-closed：任一环节异常（请求失败、响应类型不符、
+    blob sha 不对位、解码后长度与元数据 size 不符）一律
+    返回 None，调用方按「读不到/核验失败」处理——本函数
+    只负责取回全字节，完整性判定仍由调用方对全字节实算
+    SHA256（push_bundle 读回核验与 R10 远端代际校验），
+    核验强度不因取回通道改变而降低。
+    """
+    import base64
+    try:
+        r = api("GET", "/repos/%s/contents/%s?ref=%s"
+                % (repo, rel, branch))
+    except Exception:
+        return None
+    if not isinstance(r, dict) or \
+            r.get("type") not in (None, "file"):
+        return None
+    size = r.get("size")
+    content = r.get("content") or ""
+    if r.get("encoding") == "base64" and (content or size == 0):
+        try:
+            data = base64.b64decode(content)
+        except Exception:
+            data = None
+        if data is not None and \
+                (size is None or len(data) == size):
+            return data
+        # 长度不符不直接判死：落到 blob 路径复核（下方）
+    sha = r.get("sha")
+    if not sha:
+        return None
+    try:
+        b = api("GET", "/repos/%s/git/blobs/%s" % (repo, sha))
+    except Exception:
+        return None
+    if not isinstance(b, dict) or \
+            b.get("encoding") != "base64":
+        return None
+    if b.get("sha") not in (None, sha):
+        return None
+    try:
+        data = base64.b64decode(b.get("content") or "")
+    except Exception:
+        return None
+    if size is not None and len(data) != size:
+        return None
+    if b.get("size") is not None and len(data) != b["size"]:
+        return None
+    return data
+
+
 class GitHubTransport:
     """私有仓 GitHub Contents API 传输（适配 sync_8502
     _github 的传输与读回函数，延迟 import）。
@@ -467,6 +588,10 @@ class GitHubTransport:
     后启用；凭证经 sync 脚本既有连接器通道（gh_api
     surrogate），本类不接触明文 token。逐文件 PUT 的
     幂等/重试/读回核对复用 sync._put_file_contents。
+
+    读回（get）经 _github_get_bytes：>1 MB 文件 Contents
+    不返 content 时自动落 Blobs API 取全字节（2026-12-07
+    读回核验缺陷修复，见 _github_get_bytes 文档）。
     """
 
     def __init__(self, repo=DEFAULT_DATA_REPO,
@@ -479,18 +604,10 @@ class GitHubTransport:
         return sync
 
     def get(self, rel):
-        import base64
         sync = self._sync()
         rel = _safe_rel(rel)
-        try:
-            r = sync.api(
-                "GET", "/repos/%s/contents/%s?ref=%s"
-                % (self.repo, rel, self.branch))
-        except Exception:
-            return None
-        if not isinstance(r, dict) or "content" not in r:
-            return None
-        return base64.b64decode(r["content"])
+        return _github_get_bytes(sync.api, self.repo, rel,
+                                 self.branch)
 
     def put(self, rel, data: bytes):
         import base64

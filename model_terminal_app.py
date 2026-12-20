@@ -30,6 +30,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime
 
@@ -272,16 +273,45 @@ def _unavailable(data, assets=()):
 
 
 # ------------------------------------------------------------------
-# gate_ctx 组装（app 侧）：环境态沿用 terminal 现行口径
-# （freshness / home_overview），取不到时禁止新开仓并明示。
+# gate_ctx 组装（app 侧）：环境态来源优先级——
+# ① 状态服务自供 gate/env（其 GateCtx 由实测 regime 构造）；
+# ② 服务器侧实测 regime（engine.regime 正式路径，与执行侧
+#    pipeline / live cycle 同源：自动计算 + 母板 B31 对账）；
+# ③ 无实测来源 → fail-closed：按禁止新开仓呈现并显式标注
+#    未知/不可用，绝不假绿（D2-UI-07）。
+# 数据新鲜度（terminal freshness）只说明发现数据的新旧，
+# 不构成开仓许可，禁止由其推导 env_allows_buy。
 # ------------------------------------------------------------------
+
+def _measured_env():
+    """服务器侧实测环境态（engine.regime.load_market_env）。
+
+    以应用的模型库连接（生产口径即 db/sim.db，含 market_data
+    指数 bars）做自动计算并与母板 B31 对账；regime 模块自身
+    fail-closed：对账不一致/任一侧缺失/数据过期 → degraded。
+    返回 (env, allows_new_position)；模块不可用、调用异常或
+    返回无 state 时返回 (None, False)——调用方按未知处理。
+    本函数只读，不写任何库。"""
+    try:
+        from engine import regime as _regime
+    except Exception:  # noqa: BLE001 - 取不到实测来源按未知
+        return None, False
+    try:
+        env = _regime.load_market_env(con=_CONN)
+        if not isinstance(env, dict) or not env.get("state"):
+            return None, False
+        return env, bool(_regime.allows_new_position(env))
+    except Exception:  # noqa: BLE001 - 实测失败按未知，不放行
+        return None, False
+
 
 def _build_gate(status):
     gate = {"env_allows_buy": False, "circuit_breaker": None,
             "stop_broken": None, "high_vol": None,
             "now": datetime.now().isoformat(timespec="seconds"),
             "today": datetime.now().date().isoformat(),
-            "env_ok": False, "env_note": ""}
+            "env_ok": False, "env_note": "",
+            "env_state": None, "env_source": None}
     if isinstance(status, dict) and status.get("available") is not False:
         env = status.get("gate") or status.get("env") or {}
         if isinstance(env, dict) and env:
@@ -289,27 +319,50 @@ def _build_gate(status):
                 if env.get(k) is not None:
                     gate[k] = env[k]
             gate["env_ok"] = True
+            gate["env_source"] = "status"
             return gate, status
-    # 回退：terminal freshness / home 数据
-    fresh = _call(getattr(term_q, "freshness", None)) \
-        if term_q is not None else {"available": False}
-    home = _call(getattr(term_q, "home_overview", None)) \
-        if term_q is not None else {"available": False}
+    # 回退：状态服务未供 gate —— 只认服务器侧实测 regime，
+    # 不再以 freshness / home 可用性推导开仓许可（D2-UI-07：
+    # 旧回退在数据新鲜时推导出「允许新开仓」假绿，与 regime
+    # 实测 blocked_new 矛盾，且同喂状态栏与 GateCtx 两处）。
     if isinstance(status, dict):
         env = status.get("gate") or status.get("env") or {}
         if isinstance(env, dict):
             for k in ("circuit_breaker", "stop_broken", "high_vol"):
                 if env.get(k) is not None:
                     gate[k] = env[k]
-    if isinstance(fresh, dict) and fresh.get("available") \
-            and not fresh.get("stale"):
-        gate["env_allows_buy"] = bool(
-            isinstance(home, dict) and home.get("available"))
-        gate["env_ok"] = bool(gate["env_allows_buy"])
-    if not gate["env_ok"]:
+    env, allows = _measured_env()
+    gate["env_state"] = (env or {}).get("state")
+    if env is not None and gate["env_state"] != "degraded":
+        # 实测确定态（attack / cautious / blocked_new）：以实测为准
+        gate["env_allows_buy"] = bool(allows)
+        gate["env_ok"] = True
+        gate["env_source"] = "regime"
+    elif env is not None:
+        # degraded：实测来源在，但对账不一致/缺失/数据过期
         gate["env_allows_buy"] = False
-        gate["env_note"] = "环境态取数失败，按禁止新开仓呈现"
+        gate["env_ok"] = False
+        gate["env_source"] = "regime"
+        gate["env_note"] = "环境态数据不可用（%s），按禁止新开仓呈现" \
+            % (env.get("degraded_reason") or "安全降级")
+    else:
+        gate["env_allows_buy"] = False
+        gate["env_ok"] = False
+        gate["env_note"] = "环境态未知（无实测来源），按禁止新开仓呈现"
     return gate, status
+
+
+def _env_state_text(gate):
+    """状态栏环境态文案：允许只在实测/服务口径确定允许时出现；
+    确定禁止显「禁止新开仓」；未知/不可用显式标注并注明按
+    禁止呈现，绝不以「允许」字样冒充（D2-UI-07）。"""
+    if gate.get("env_allows_buy"):
+        return "允许新开仓"
+    if gate.get("env_ok"):
+        return "禁止新开仓"
+    if gate.get("env_state") == "degraded":
+        return "不可用（按禁止新开仓呈现）"
+    return "未知（按禁止新开仓呈现）"
 
 
 STATE_LABELS = {"LIVE": "实时", "RECOVERING": "延迟（恢复中）",
@@ -482,7 +535,7 @@ def render_status_bar(status, gate):
     else:
         st.error("🔴 行情五态：缺失（状态服务无返回）——"
                  "按断流呈现，下单禁用")
-    env_txt = "允许新开仓" if gate.get("env_allows_buy") else "禁止新开仓"
+    env_txt = _env_state_text(gate)
     cb = gate.get("circuit_breaker")
     if cb is None:
         # 网页进程无独立熔断观测输入；页面下单实际经 _GATECTX
@@ -812,9 +865,253 @@ with st.sidebar.expander("数据资产状态（六态）", expanded=False):
                    "上游不可用 SOURCE_UNAVAILABLE；判定只读，"
                    "新鲜度阈值为建议值（未裁定）")
 
+# ------------------------------------------------------------------
+# 判断层 J1：验证状态标记与清单环境提示位（口径 mf-tier-1.0）
+#
+# 语义分级（用户 2026-12-07 22:46/22:48 硬性要求）：执行参考
+# 清单是页面最高语义等级——只有清单成员可带「可执行参考」
+# 标记；01/04 两页其余一切呈现标的的列表与表格逐处带验证
+# 状态标记，标记由 tier_ladder 的真实状态驱动（研究链 /
+# 期满 / 判定 / 失效），未通过验证一律显「未验证」，状态
+# 无从对应显「状态未知（按未验证处理）」，不得裸奔。
+# ------------------------------------------------------------------
+
+_J1_MARK_MEMBER = "可执行参考（已通过验证·可交付执行）"
+_J1_MARK_UNKNOWN = "状态未知（按未验证处理）"
+
+
+def _j1_ladder():
+    if term_q is None:
+        return {"available": False, "reason": "查询层未就绪"}
+    return _call(getattr(term_q, "tier_ladder", None))
+
+
+def _j1_mark_map(ladder):
+    """candidate_id / chain_id / symbol 三键同指的标记索引。"""
+    out = {}
+    if isinstance(ladder, dict) and ladder.get("available"):
+        for e in ladder.get("candidates") or []:
+            if not isinstance(e, dict):
+                continue
+            for k in (e.get("candidate_id"), e.get("chain_id"),
+                      e.get("symbol")):
+                if k is not None:
+                    out[k] = e
+                    out[str(k)] = e
+    return out
+
+
+def _j1_mark(mmap, *keys):
+    """按候选键取验证状态标记；无从对应显状态未知。"""
+    for k in keys:
+        if k is None:
+            continue
+        e = mmap.get(k) or mmap.get(str(k))
+        if e is not None:
+            return e.get("mark_label") or _J1_MARK_UNKNOWN
+    return _J1_MARK_UNKNOWN
+
+
+def _j1_env_line(status):
+    """清单头部环境提示位：只转述状态服务返回的实测字段
+    （gate/env 子字典或顶层 b31 / env_allows_buy）；无实测
+    来源显缺失。严禁用 freshness 推导值填充（D2-UI-07 假绿
+    同路禁区；本批只消费其口径，不改其回退逻辑）。"""
+    env = None
+    if isinstance(status, dict):
+        for k in ("gate", "env"):
+            v = status.get(k)
+            if isinstance(v, dict) and v:
+                env = v
+                break
+        if env is None:
+            env = status
+    if isinstance(env, dict):
+        b31 = env.get("b31")
+        if b31 is not None:
+            when = env.get("b31_date") or env.get("b31_asof") \
+                or ""
+            return "环境：B31 %s（状态服务实测%s）" % (
+                "是" if b31 else "否",
+                "，%s" % when if when else "")
+        allows = env.get("env_allows_buy")
+        if allows is not None:
+            return "环境：状态服务实测——%s" % (
+                "允许新开仓" if allows else "禁止新开仓")
+    return "环境：—缺失—（未取得实测，不作判断依据）"
+
+
+def _j1_member_row(m):
+    """清单成员行（字段固定，备包 §1.3）：不利面与资格项
+    同等显著；数值全部来自 tier_ladder 落字事实复算。"""
+    q = m.get("qualifications") or {}
+    mt = m.get("metrics") or {}
+    inv = m.get("invalidation") or {}
+    anc = m.get("anchor") or {}
+    dt = m.get("dates") or {}
+    tf = m.get("tracking_facts") or {}
+
+    def _pct(v):
+        return MISSING if v is None else "%+.2f%%" % v
+
+    return {
+        "标的": "%s %s" % (m.get("symbol") or MISSING,
+                           m.get("name") or MISSING),
+        "验证状态": _J1_MARK_MEMBER,
+        "资格四项": "Q1 研究链 %s｜Q2 期满验证 %s｜"
+                    "Q3 窗口验证 %s｜Q4 可评估 %s"
+                    % (q.get("Q1") or MISSING,
+                       q.get("Q2") or MISSING,
+                       q.get("Q3") or MISSING,
+                       q.get("Q4") or MISSING),
+        "三指标": "超额 %s｜窗口最大回撤 %s｜锚破：%s"
+                  % (_pct(mt.get("excess_pct")),
+                     _pct(mt.get("max_drawdown_pct")),
+                     "否" if mt.get("anchor_broken") is False
+                     else ("是" if mt.get("anchor_broken")
+                           else MISSING)),
+        "锚与现价": "锚 %s（%s）｜最新收盘 %s｜锚距 %s"
+                    % (anc.get("price")
+                       if anc.get("price") is not None
+                       else MISSING,
+                       anc.get("date") or MISSING,
+                       m.get("latest_close")
+                       if m.get("latest_close") is not None
+                       else MISSING,
+                       _pct(m.get("anchor_distance_pct"))),
+        "失效状态": "锚 %s；数据 %s；口径 %s；归档 %s"
+                    % (inv.get("anchor") or MISSING,
+                       inv.get("data") or MISSING,
+                       inv.get("caliber") or MISSING,
+                       inv.get("archived") or MISSING),
+        "日期": "发现 %s｜T+20 期满 %s｜判定落字 %s"
+                % (dt.get("discovered") or MISSING,
+                   dt.get("t20_due") or MISSING,
+                   dt.get("decided") or MISSING),
+        "背景证据（非资格条件）":
+            "累计上榜 %s 天｜机构累计净买入 %s｜最近上榜 %s"
+            "（单一来源 inst_lhb_live）"
+            % (tf.get("board_days")
+               if tf.get("board_days") is not None else MISSING,
+               _p04_money(tf.get("inst_net_total")),
+               tf.get("last_board_date") or MISSING),
+    }
+
+
+def _j1_review_value(v):
+    """复核逐项字段展示：缺失显缺失，结构化值转 JSON 文本。"""
+    if v is None:
+        return MISSING
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return str(v)
+
+
+def _j1_show_review_items(detail):
+    """备料复核逐项明细渲染（T-2／T-3 共用组件）：首行常驻
+    clean 语义注，其后 14 项逐项表（项名｜六态｜期望｜实际
+    ｜解释）。detail 为 queries 层带出的复核记录派生 dict
+    （items 已解析）；缺失如实显缺失，不渲染任何通过徽章。"""
+    if not isinstance(detail, dict):
+        st.write("复核记录：—缺失—")
+        return
+    st.caption("备料复核明细 · mf-review-1.1 · asof %s · "
+               "复核方 %s · 结论 %s——逐项为备料落字与同口径"
+               "重算的比对结果；clean 仅表示备料落字与重算"
+               "一致，不代表上游核验通过、不代表交易资格。"
+               % (detail.get("asof_date") or MISSING,
+                  detail.get("reviewer") or MISSING,
+                  detail.get("verdict") or MISSING))
+    rows = []
+    for it in detail.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        rows.append({
+            "项名": _j1_review_value(it.get("item")),
+            "项状态": _j1_review_value(it.get("status")),
+            "期望": _j1_review_value(it.get("expected")),
+            "实际": _j1_review_value(it.get("actual")),
+            "解释": _j1_review_value(it.get("explanation")),
+        })
+    if rows:
+        st.dataframe(pd.DataFrame(rows), width="stretch")
+    else:
+        st.write("逐项记录：—缺失—")
+
+
 # === PAGE_01_WORKBENCH ===
 if _PAGE == PAGES[0]:
     st.header("01 工作台")
+    st.subheader("机会与验证链（口径 mf-tier-1.0）")
+    _asset_notice("pool_work", "trial_db")
+    _lad1 = _j1_ladder()
+    _j1_map_01 = _j1_mark_map(_lad1)
+    if not _unavailable(_lad1, assets=("pool_work", "trial_db")):
+        _dd1 = _lad1.get("data_dates") or {}
+        _env1 = _j1_env_line(_STATUS)
+        _icon1 = "🟡" if "—缺失—" in _env1 else (
+            "🔴" if ("B31 否" in _env1 or "禁止新开仓" in _env1)
+            else "🟢")
+        st.markdown("%s **环境与状态**：%s｜数据截至：发现 %s / "
+                    "备料 %s / 行情 %s"
+                    % (_icon1, _env1,
+                       _dd1.get("events") or MISSING,
+                       _dd1.get("briefs_asof") or MISSING,
+                       _dd1.get("bars") or MISSING))
+        _comp1 = _lad1.get("completion") or {}
+        _cnt1 = _lad1.get("counts") or {}
+        _mem1 = _lad1.get("members") or []
+        _mem_txt = ""
+        if _mem1:
+            _mem_txt = "：%s（明细见 04 页顶部执行参考清单）" \
+                % "、".join("%s %s" % (m.get("symbol"),
+                                       m.get("name"))
+                            for m in _mem1)
+        st.markdown("已验证可执行（执行参考清单）：**%s** 只%s"
+                    % (_cnt1.get("members")
+                       if _cnt1.get("members") is not None
+                       else MISSING, _mem_txt))
+        _c1 = _lad1.get("counts") or {}
+        st.markdown("**验证链进度**：发现 %s → 备料研究 %s → "
+                    "期满验证 %s → 可交付 %s"
+                    % (_c1.get("discovered")
+                       if _c1.get("discovered") is not None else MISSING,
+                       _c1.get("research_complete")
+                       if _c1.get("research_complete") is not None
+                       else MISSING,
+                       _c1.get("matured")
+                       if _c1.get("matured") is not None else MISSING,
+                       _c1.get("members")
+                       if _c1.get("members") is not None else MISSING))
+        _comp_items = (
+            ("valid_prep", "有效备料"),
+            ("complete_dossiers", "完整研究档案"),
+            ("formal_reviews", "正式复核"),
+            ("t20_writeback_done", "T+20 回写完成"),
+            ("all_qualified", "满足全部资格"),
+            ("in_decision_view", "进入决策视野"))
+        _cc = st.columns(3)
+        for _i, (_k, _label) in enumerate(_comp_items):
+            _v = _comp1.get(_k)
+            _cc[_i % 3].metric(
+                _label, _v if _v is not None else MISSING)
+        with st.expander("完成度口径说明（默认收起）",
+                         expanded=False):
+            st.caption("验证链完成度为 mf-tier-1.0 口径，与发现量"
+                       "（候选 %s 只）分开统计、不可相加；正式 "
+                       "Forward 样本 %s 条——成熟样本未达 judge "
+                       "门槛，单个候选达标不代表策略有效"
+                       % (_cnt1.get("total_candidates")
+                          if _cnt1.get("total_candidates") is not None
+                          else MISSING,
+                          _lad1.get("forward_samples")
+                          if _lad1.get("forward_samples") is not None
+                          else MISSING))
+        for _w in _lad1.get("warnings") or []:
+            st.warning("⚠️ 派生与判定记录不一致（%s）：%s"
+                       % (_w.get("chain_id") or MISSING,
+                          _w.get("detail") or MISSING))
+
     counts = _call(getattr(mt_q, "Q_HOME_COUNTS", None),
                    _CONN, _GATE) if mt_q is not None else \
         {"available": False, "reason": "后端未就绪"}
@@ -841,6 +1138,19 @@ if _PAGE == PAGES[0]:
                    % (_val(counts, "note", "definition")
                       or "Judge / Forward / 试用三数分开统计，"
                          "或发现/研究/验证三计数分开统计"))
+        _rc_tot = _val(src, "total_chains")
+        _rc_pr = _val(src, "pending_research")
+        _rc_pv = _val(src, "pending_formal_validation")
+        _rc_fd = _val(src, "formal_decided")
+        if None not in (_rc_tot, _rc_pr, _rc_pv, _rc_fd):
+            st.caption("候选对账（互斥分区、合计可复算）：")
+            st.caption("待研究：%s" % _rc_pr)
+            st.caption("待验证：%s" % _rc_pv)
+            st.caption("已有规则判定记录：%s" % _rc_fd)
+            st.caption("候选总数：%s" % _rc_tot)
+            st.caption("注：规则判定记录不等于正式验证通过，"
+                       "也不代表策略有效（正式 Forward 样本"
+                       "仍为 0）")
 
     st.subheader("市场总览")
     mkt = _call(getattr(mt_q, "Q_MKT_OVERVIEW", None), _CONN) \
@@ -887,8 +1197,30 @@ if _PAGE == PAGES[0]:
     todo = _call(getattr(mt_q, "Q_TODO", None), _CONN) \
         if mt_q is not None else {"available": False}
     if not _unavailable(todo):
-        _show_rows(_rows(todo, "todos", "rows"))
-        st.caption("待办含：待研究 / 待决策 / 待追踪")
+        _trows = []
+        for _r in _rows(todo, "todos", "rows"):
+            if isinstance(_r, dict):
+                _r = dict(_r)
+                _r["验证状态"] = _j1_mark(
+                    _j1_map_01, _r.get("chain_id"),
+                    _r.get("candidate_id"), _r.get("symbol"))
+                # 同类排查（2026-12-07）：待办行若带代码/名称，
+                # 键序前置到表首两列（_show_rows 按 dict 序渲染），
+                # 与 04 页 B 区同口径；无此二键的行原样不动。
+                _head = {}
+                for _k in ("symbol", "name"):
+                    if _k in _r:
+                        _head[_k] = _r.pop(_k)
+                if _head:
+                    _head.update(_r)
+                    _r = _head
+            _trows.append(_r)
+        _show_rows(_trows)
+        with st.expander("待办口径说明（默认收起）",
+                         expanded=False):
+            st.caption("待办含：待研究 / 待决策 / 待追踪；验证状态"
+                       "按 mf-tier-1.0 派生，未通过验证者一律标"
+                       "「未验证」，不作执行参考")
 
     st.subheader("账户摘要（两账户同口径呈现）")
     for acct in ACCOUNTS:
@@ -939,15 +1271,21 @@ if _PAGE == PAGES[0]:
     _jc1, _jc2 = st.columns(2)
     with _jc1:
         if _cand_keys:
-            _j1 = st.selectbox("重点候选（J1 · 跳 04 档案）",
-                               _cand_keys, key="w_j1_key")
+            _j1 = st.selectbox(
+                "重点候选（J1 · 跳 04 档案）", _cand_keys,
+                key="w_j1_key",
+                format_func=lambda k: "%s｜%s" % (
+                    k, _j1_mark(_j1_map_01, k)))
             if st.button("打开候选档案（J1）", key="w_j1_go"):
                 st.session_state["mt_focus_candidate"] = str(_j1)
                 st.session_state["mt_goto"] = PAGES[3]
                 st.rerun()
         if _todo_keys:
-            _j2 = st.selectbox("待办条目（J2 · 跳 04 决策区）",
-                               _todo_keys, key="w_j2_key")
+            _j2 = st.selectbox(
+                "待办条目（J2 · 跳 04 决策区）", _todo_keys,
+                key="w_j2_key",
+                format_func=lambda k: "%s｜%s" % (
+                    k, _j1_mark(_j1_map_01, k)))
             if st.button("去处理待办（J2）", key="w_j2_go"):
                 st.session_state["mt_focus_candidate"] = str(_j2)
                 st.session_state["mt_goto"] = PAGES[3]
@@ -972,7 +1310,9 @@ if _PAGE == PAGES[0]:
 # === PAGE_02_MODEL_TRADING ===
 if _PAGE == PAGES[1]:
     st.header("02 模型交易")
-    st.info("模型假设明示条（常驻，不可折叠）："
+    with st.expander("模型假设明示条（口径说明，默认收起）",
+                     expanded=False):
+        st.info("模型假设明示条："
             "①本页为模型交易——纸面订单模拟，非真实成交；"
             "②精度边界 L1 分钟级：无法还原排队位置与盘口深度，"
             "成交为保守规则下的模型判定；"
@@ -1158,12 +1498,16 @@ if _PAGE == PAGES[1]:
                         ("PENDING", "OPEN", "PARTIAL")]
                 st.caption("已按 J3 跳转预过滤：仅未终态订单")
             _show_rows(disp)
-            st.caption("含已成/剩余、成交均价（avg_fill_price）、"
-                       "来源/依据（source/basis_grade）、行情异常标记")
+            with st.expander("订单簿口径说明（默认收起）",
+                             expanded=False):
+                st.caption("含已成/剩余、成交均价（avg_fill_price）、"
+                           "来源/依据（source/basis_grade）、行情异常标记")
             st.markdown("**订单详情（来源链 + 事件时间线）**")
-            st.caption("事件时间线（paper_order_events 直读，"
-                       "经 Q_ORDER_DETAIL）：输入订单号后下方"
-                       "完整呈现全部事件与该订单成交")
+            with st.expander("订单详情口径说明（默认收起）",
+                             expanded=False):
+                st.caption("事件时间线（paper_order_events 直读，"
+                           "经 Q_ORDER_DETAIL）：输入订单号后下方"
+                           "完整呈现全部事件与该订单成交")
             _focus_oid = st.session_state.pop(
                 "mt_focus_order", None)
             if _focus_oid:
@@ -1259,9 +1603,11 @@ if _PAGE == PAGES[1]:
                         r["fill_model_version"] = MISSING
                     frows.append(r)
             _show_rows(frows)
-            st.caption("每笔成交带粒度标记 granularity=L1 与 "
-                       "fill_model_version（成交模型版本）；"
-                       + _frozen_quote_note(_STATUS))
+            with st.expander("成交口径说明（默认收起）",
+                             expanded=False):
+                st.caption("每笔成交带粒度标记 granularity=L1 与 "
+                           "fill_model_version（成交模型版本）；"
+                           + _frozen_quote_note(_STATUS))
             if frows:
                 df = pd.DataFrame(frows)
                 st.download_button(
@@ -1292,10 +1638,12 @@ if _PAGE == PAGES[1]:
             if not _unavailable(pos, assets=("model_db",)):
                 prows = _recon_rows(_rows(pos, "positions", "rows"))
                 _show_rows(prows)
-                st.caption("持仓勾稽展开：冻结 + 可卖 + 当日买入"
-                           "不可卖（勾稽差额）= 持仓数量；含浮盈、"
-                           "止损条件单承载；缺失显缺失；"
-                           + _frozen_quote_note(_STATUS))
+                with st.expander("持仓口径说明（默认收起）",
+                                 expanded=False):
+                    st.caption("持仓勾稽展开：冻结 + 可卖 + 当日买入"
+                               "不可卖（勾稽差额）= 持仓数量；含浮盈、"
+                               "止损条件单承载；缺失显缺失；"
+                               + _frozen_quote_note(_STATUS))
                 sell_sym = st.text_input(
                     "卖出标的（生成草稿回下单票）",
                     key="sell_%s" % acct)
@@ -1313,8 +1661,10 @@ if _PAGE == PAGES[1]:
         if not _unavailable(inbox, assets=("model_db",)):
             irows = _rows(inbox, "items", "rows")
             _show_rows(irows)
-            st.caption("收件箱含停留天数与到期提示（见上表列）；"
-                       "终局处置三类：转订单草稿 / 归档 / 放弃")
+            with st.expander("收件箱口径说明（默认收起）",
+                             expanded=False):
+                st.caption("收件箱含停留天数与到期提示（见上表列）；"
+                           "终局处置三类：转订单草稿 / 归档 / 放弃")
             iid = st.text_input("收件箱条目 ID", key="mt_iid")
             action = st.selectbox(
                 "终局处置（三类）",
@@ -1397,16 +1747,22 @@ if _PAGE == PAGES[2]:
                            cash if cash is not None else MISSING))
             pos = _call(getattr(mt_q, "Q_POSITIONS", None),
                         _CONN, acct) if mt_q is not None else {}
-            st.write("持仓账面（只读，勾稽展开：冻结 + 可卖 + "
-                     "当日买入不可卖 = 持仓数量）")
+            st.write("持仓账面")
             _show_rows(_recon_rows(_rows(pos, "positions", "rows")))
-            st.caption(_frozen_quote_note(_STATUS))
+            with st.expander("持仓口径说明（默认收起）",
+                             expanded=False):
+                st.caption("只读，勾稽展开：冻结 + 可卖 + "
+                           "当日买入不可卖 = 持仓数量；"
+                           + _frozen_quote_note(_STATUS))
         orders = _call(getattr(mt_q, "Q_ORDERS", None), _CONN,
                        {"account": acct}) if mt_q is not None else {}
         fills = _call(getattr(mt_q, "Q_FILLS", None), _CONN,
                       {"account": acct}) if mt_q is not None else {}
-        st.write("历史订单与成交：①纸面（模型交易）分列如下；"
-                 "②信号级记录与纸面严格分列，不混数")
+        st.write("历史订单与成交")
+        with st.expander("历史订单口径说明（默认收起）",
+                         expanded=False):
+            st.caption("①纸面（模型交易）分列如下；"
+                       "②信号级记录与纸面严格分列，不混数")
         _show_rows(_rows(orders, "orders", "rows"))
         _show_rows(_rows(fills, "fills", "rows"))
         # J9/J10：只读回溯跳转（本页仍零写操作，仅查询与页面切换）
@@ -1467,13 +1823,15 @@ if _PAGE == PAGES[2]:
                            or ([rev] if isinstance(rev, dict) else []))
                 n = _val(rev, "sample_count", "n") \
                     if isinstance(rev, dict) else None
-            st.caption("区间：%s｜口径：%s｜样本数：%s%s"
-                       % (_val(rev, "range", "period") or MISSING,
-                          _val(rev, "definition", "basis") or MISSING,
-                          n if n is not None else MISSING,
-                          "｜样本不足，结论如实标注 INSUFFICIENT"
-                          if (n is not None and n < 20)
-                          else ""))
+            with st.expander("复盘口径说明（默认收起）",
+                             expanded=False):
+                st.caption("区间：%s｜口径：%s｜样本数：%s%s"
+                           % (_val(rev, "range", "period") or MISSING,
+                              _val(rev, "definition", "basis") or MISSING,
+                              n if n is not None else MISSING,
+                              "｜样本不足，结论如实标注 INSUFFICIENT"
+                              if (n is not None and n < 20)
+                              else ""))
     st.subheader("真实账户（镜像摘要占位）")
     st.markdown("来源：**实盘战绩本**（镜像摘要，与模型账户严格"
                 "分开呈现、不混数）：%s"
@@ -1582,7 +1940,7 @@ def _p04_evidence(row):
 def _p04_sorted(rows):
     """B 区排序（三段稳定排序，依据均为行内真实字段）：
     研究进度（研究中＞待验证＞新发现＞待备料＞观察中＞已归档）
-    → 数据日期新→旧 → 候选编号小→大。机构净买入不参与排序。"""
+    → 行情日期新→旧 → 候选编号小→大。机构净买入不参与排序。"""
     out = list(rows)
     out.sort(key=lambda r: r.get("candidate_id")
              if isinstance(r.get("candidate_id"), (int, float))
@@ -1631,210 +1989,463 @@ if _PAGE == PAGES[3]:
     if _focus_note:
         st.caption("跨页来源：%s" % _focus_note)
 
-    st.subheader("A 区 · 市场发现与机构证据")
-    _asset_notice("pool_work", "formal_pool")
-    disc = _call(getattr(mt_q, "Q_DISCOVERY", None), _CONN) \
-        if mt_q is not None else {"available": False}
-    disc_rows = []
-    if not _unavailable(disc, assets=("pool_work", "formal_pool")):
-        disc_rows = _rows(disc, "rows", "events")
-        _disc_in = _unwrap(disc)
-        st.caption("发现日期：%s｜事件 %s 条（新候选 %s / 更新 %s）"
-                   "｜%s｜%s"
-                   % (_p04_cell(_val(_disc_in, "date")),
-                      _p04_cell(_val(_disc_in, "events")),
-                      _p04_cell(_val(_disc_in, "new_candidates")),
-                      _p04_cell(_val(_disc_in,
-                                      "updated_candidates")),
-                      _val(_disc_in, "coverage_note") or MISSING,
-                      _val(_disc_in, "source_note") or MISSING))
-        _p04_show(disc_rows, [
-            ("symbol", "代码", None),
-            ("name", "名称", None),
-            ("market", "市场", None),
-            ("discovered_at", "发现日期",
-             lambda v: str(v)[:10] if v else MISSING),
-            ("inst_net", "机构净买入（元）", _p04_money),
-            ("trigger_condition", "触发原因", None),
-            ("source_id", "证据来源", None),
-            ("obtained_via", "获取方式", None),
-            ("is_new", "新候选",
-             lambda v: MISSING if v is None
-             else ("是" if v else "否")),
-        ])
-        if disc_rows:
-            with st.expander("A 区详情（原始字段：ID / 时间戳 / "
-                             "证据 JSON 等内部字段）"):
-                _show_rows(disc_rows)
-        st.caption("龙虎榜机构榜 / 席位 / 事件流 / 板块证据状态；"
-                   "机构影子筛选不入信号链（标注）；机构净买入"
-                   "是发现证据，不等于买入信号")
-
-    st.subheader("B 区 · 观察池筛选与校验")
+    # 判断层 J1 第一屏（23:00 布局裁定）：①环境与状态一行
+    # ②交付清单（执行参考清单，页面最高位）③验证链进度一条；
+    # A/B/C 降为其后的支撑证据层（默认折叠）。
+    _lad = _j1_ladder()
+    _j1_map = _j1_mark_map(_lad)
+    _dd = _lad.get("data_dates") or {}
+    _cnt = _lad.get("counts") or {}
+    _env_txt = _j1_env_line(_STATUS)
+    if "—缺失—" in _env_txt:
+        _env_icon = "🟡"
+    elif "B31 否" in _env_txt or "禁止新开仓" in _env_txt:
+        _env_icon = "🔴"
+    else:
+        _env_icon = "🟢"
+    st.markdown("%s **环境与状态**：%s｜数据截至：发现 %s / "
+                "备料 %s / 行情 %s"
+                % (_env_icon, _env_txt,
+                   _p04_cell(_dd.get("events")),
+                   _p04_cell(_dd.get("briefs_asof")),
+                   _p04_cell(_dd.get("bars"))))
+    st.subheader("执行参考清单 · 口径 mf-tier-1.0")
     _asset_notice("pool_work", "trial_db")
-    scr = _call(getattr(mt_q, "Q_SCREEN", None), _CONN) \
-        if mt_q is not None else {"available": False}
-    pool_rows = []
-    if not _unavailable(scr, assets=("pool_work", "trial_db")):
-        pool_rows = [dict(r) for r in _rows(scr, "rows", "results")
-                     if isinstance(r, dict)]
-        _scr_in = _unwrap(scr)
-        # A 区最新发现日事件的机构净买入按 candidate_id 关联到
-        # 候选行（仅当日有事件的候选有值，其余如实缺失）；派生
-        # 展示字段只存于本页副本，不回写后端返回对象之外。
-        _inst_by_cand = {}
-        for _e in disc_rows:
-            if isinstance(_e, dict) \
-                    and _e.get("candidate_id") is not None \
-                    and _e.get("inst_net") is not None:
-                _inst_by_cand[_e["candidate_id"]] = _e["inst_net"]
-        for _r in pool_rows:
-            _r["_inst_latest"] = _inst_by_cand.get(
-                _r.get("candidate_id"))
-            _r["_type_label"] = _P04_TYPE_LABELS.get(
-                str(_r.get("opportunity_type")),
-                _p04_cell(_r.get("opportunity_type")))
-            _r["_sector_label"] = _r.get("sector") or MISSING
-            _r["_completeness"] = _p04_completeness(_r)
-            _r["_evidence"] = _p04_evidence(_r)
-            _r["_chg"] = None
+    if not _unavailable(_lad, assets=("pool_work", "trial_db")):
+        st.caption("不是买入信号，不生成订单。")
+        _mem = _lad.get("members") or []
+        if _mem:
+            st.dataframe(
+                pd.DataFrame([_j1_member_row(m) for m in _mem]),
+                width="stretch")
+            with st.expander("达标口径说明（默认收起）",
+                             expanded=False):
+                st.caption("达标（mf-tier-1.0）指研究链完整＋单"
+                           "样本 T+20 窗口验证过线＋判定记录落字；"
+                           "单个候选达标不代表策略有效（judge "
+                           "因子级判定独立，成熟 forward 样本现为"
+                           " %s）"
+                           % (_lad.get("forward_samples")
+                              if _lad.get("forward_samples")
+                              is not None else MISSING))
+            for _m in _mem:
+                with st.expander(
+                        "依据入口 · %s %s（复核记录）"
+                        % (_m.get("symbol") or MISSING,
+                           _m.get("name") or MISSING),
+                        expanded=False):
+                    _j1_show_review_items(
+                        (_m.get("refs") or {}).get("review_detail"))
+        else:
+            st.markdown("**当前 0 只。** 没有候选走完验证链并"
+                        "通过验证——这是合法结果，不是故障。")
+            _blk = None
+            if (_cnt.get("discovered") or 0) > 0 and not \
+                    _cnt.get("research_complete"):
+                _blk = "二级·研究链"
+            elif (_cnt.get("research_complete") or 0) > 0 \
+                    and not _cnt.get("matured"):
+                _blk = "三级·期满验证"
+            elif (_cnt.get("matured") or 0) > 0:
+                _blk = "四级·达标判定"
+            if _blk:
+                _top = {}
+                for _e in _lad.get("candidates") or []:
+                    if isinstance(_e, dict) \
+                            and not _e.get("member"):
+                        _c = (_e.get("rejection")
+                              or {}).get("code")
+                        if _c:
+                            _top[_c] = _top.get(_c, 0) + 1
+                _top_s = "、".join(
+                    "%s ×%d" % kv for kv in sorted(
+                        _top.items(), key=lambda kv: -kv[1])[:2])
+                st.markdown("验证链堵点在 **%s**（主要卡点：%s；"
+                            "逐只见下方剔除名单）"
+                            % (_blk, _top_s or MISSING))
+            _pn = _lad.get("pilot_note")
+            if isinstance(_pn, dict) and _pn.get("point"):
+                st.caption("最近到期：%s %s 于 %s（%s）"
+                           % (_pn.get("chain_id") or MISSING,
+                              _pn.get("point"),
+                              _pn.get("due") or MISSING,
+                              _pn.get("note") or MISSING))
+        for _w in _lad.get("warnings") or []:
+            st.warning("⚠️ 派生与判定记录不一致（%s）：%s"
+                       % (_w.get("chain_id") or MISSING,
+                          _w.get("detail") or MISSING))
+        _rej_rows = [{
+            "chain_id": e.get("chain_id"),
+            "symbol": e.get("symbol"),
+            "name": e.get("name"),
+            "mark_label": e.get("mark_label"),
+            "code": (e.get("rejection") or {}).get("code"),
+            "mark_detail": e.get("mark_detail"),
+            "review": e.get("review"),
+        } for e in _lad.get("candidates") or []
+            if isinstance(e, dict) and not e.get("member")]
+        if _rej_rows:
+            with st.expander("剔除名单（每只未入选标的的卡点"
+                             "，共 %d 只）" % len(_rej_rows)):
+                _p04_show(_rej_rows, [
+                    ("chain_id", "链", None),
+                    ("symbol", "代码", None),
+                    ("name", "名称", None),
+                    ("mark_label", "验证状态", None),
+                    ("code", "原因码", None),
+                    ("mark_detail", "卡点说明", None),
+                ])
+                for _rr in _rej_rows:
+                    if _rr.get("code") != "review_not_clean":
+                        continue
+                    with st.expander(
+                            "复核卡点明细 · %s（review_not_clean）"
+                            % (_rr.get("chain_id") or MISSING),
+                            expanded=False):
+                        _rd = _rr.get("review")
+                        if isinstance(_rd, dict):
+                            st.write("复核结论：%s（非 MATCH 项如下）"
+                                     % (_rd.get("verdict")
+                                        or MISSING))
+                            _nm = [it for it in
+                                   _rd.get("items") or []
+                                   if isinstance(it, dict)
+                                   and it.get("status") != "MATCH"]
+                            _j1_show_review_items(
+                                dict(_rd, items=_nm))
+                        else:
+                            st.write("复核记录：—缺失—（无复核记录）")
+    st.markdown("**验证链进度**：发现 %s → 备料研究 %s → "
+                "期满验证 %s → 可交付 %s"
+                % (_cnt.get("discovered")
+                   if _cnt.get("discovered") is not None
+                   else MISSING,
+                   _cnt.get("research_complete")
+                   if _cnt.get("research_complete")
+                   is not None else MISSING,
+                   _cnt.get("matured")
+                   if _cnt.get("matured") is not None
+                   else MISSING,
+                   _cnt.get("members")
+                   if _cnt.get("members") is not None
+                   else MISSING))
 
-        def _p04_filter(label, key, field):
-            opts = sorted({_r.get(field) for _r in pool_rows
-                           if _r.get(field) is not None})
-            if not opts:
-                return None
-            return st.multiselect(label, opts, default=opts,
-                                  key=key)
-
-        _fc1, _fc2, _fc3, _fc4, _fc5 = st.columns(5)
-        with _fc1:
-            _f_type = _p04_filter("机会类型", "b_f_type",
-                                  "_type_label")
-        with _fc2:
-            _f_sector = _p04_filter("所属板块", "b_f_sector",
-                                    "_sector_label")
-        with _fc3:
-            _f_state = _p04_filter("研究状态", "b_f_state",
-                                   "display_state")
-        with _fc4:
-            _f_comp = _p04_filter("数据完整性", "b_f_comp",
-                                  "_completeness")
-        with _fc5:
-            _f_ev = _p04_filter("机构发现证据", "b_f_ev",
-                                "_evidence")
-        shown = []
-        for _r in pool_rows:
-            if _f_type is not None \
-                    and _r.get("_type_label") not in _f_type:
-                continue
-            if _f_sector is not None \
-                    and _r.get("_sector_label") not in _f_sector:
-                continue
-            if _f_state is not None \
-                    and _r.get("display_state") not in _f_state:
-                continue
-            if _f_comp is not None \
-                    and _r.get("_completeness") not in _f_comp:
-                continue
-            if _f_ev is not None \
-                    and _r.get("_evidence") not in _f_ev:
-                continue
-            shown.append(_r)
-        shown = _p04_sorted(shown)
-        st.caption("置顶与排序依据（均为候选行内真实字段）："
-                   "研究进度（研究中＞待验证＞新发现＞待备料＞"
-                   "观察中＞已归档）→ 数据日期新→旧 → 候选编号；"
-                   "机构净买入不参与排序（净买入≠买入信号）。"
-                   "筛选后 %d / 共 %d 个候选"
-                   % (len(shown), len(pool_rows)))
-        if shown:
-            st.dataframe(pd.DataFrame(_p04_frame(shown, [
-                ("chain_id", "链", None),
+    with st.expander("A 区 · 市场发现与机构证据（支撑证据层）", expanded=False):
+        _asset_notice("pool_work", "formal_pool")
+        disc = _call(getattr(mt_q, "Q_DISCOVERY", None), _CONN) \
+            if mt_q is not None else {"available": False}
+        disc_rows = []
+        if not _unavailable(disc, assets=("pool_work", "formal_pool")):
+            disc_rows = _rows(disc, "rows", "events")
+            _disc_in = _unwrap(disc)
+            st.caption("发现日期：%s｜事件 %s 条（新候选 %s / 更新 %s）"
+                       "｜累计发现事件 %s 条｜候选共 %s 只｜%s｜%s"
+                       % (_p04_cell(_val(_disc_in, "date")),
+                          _p04_cell(_val(_disc_in, "events")),
+                          _p04_cell(_val(_disc_in, "new_candidates")),
+                          _p04_cell(_val(_disc_in,
+                                          "updated_candidates")),
+                          _p04_cell(_val(_disc_in, "total_events")),
+                          _p04_cell(_val(_disc_in,
+                                          "total_candidates")),
+                          _val(_disc_in, "coverage_note") or MISSING,
+                          _val(_disc_in, "source_note") or MISSING))
+            st.caption("⚠️ 本区仅为发现层呈现：所列标的均未通过"
+                       "验证（逐行见「验证状态」），不可作执行"
+                       "参考；可执行参考只认本页顶部「执行参考"
+                       "清单」。")
+            for _e in disc_rows:
+                if isinstance(_e, dict):
+                    _e["_verify_mark"] = _j1_mark(
+                        _j1_map, _e.get("candidate_id"),
+                        _e.get("chain_id"))
+            _p04_show(disc_rows, [
                 ("symbol", "代码", None),
                 ("name", "名称", None),
-                ("_type_label", "机会类型", None),
-                ("_inst_latest", "机构净买入·最新发现日（元）",
-                 _p04_money),
-                ("_sector_label", "所属板块", None),
-                ("latest_close", "最新收盘价", None),
-                ("_chg", "涨跌幅", None),
-                ("data_date", "数据日期", None),
-                ("_completeness", "完整性", None),
-                ("display_state", "研究状态", None),
-                ("decision", "研究决策", None),
-            ])), width="stretch")
-        elif pool_rows:
-            st.warning("筛选结果为空：候选数据存在（共 %d 个），"
-                       "当前筛选未匹配任何候选——与「暂无可用"
-                       "数据」不同，请调整筛选"
-                       % len(pool_rows))
-        else:
-            st.write("暂无可用数据")
-        st.caption("筛选口径：%s｜运行号：%s｜数据日期：%s｜"
-                   "含三重校验结果；评分 PROPOSAL（未冻结）"
-                   % (_val(_scr_in, "definition", "basis")
-                      or MISSING,
-                      _val(_scr_in, "run_id", "run_no") or MISSING,
-                      _val(_scr_in, "data_date", "asof_date",
-                           "asof") or MISSING))
-        st.caption("涨跌幅：观察池查询仅提供最新收盘、无前收"
-                   "对照，按规则不计算、不展示涨跌（整列缺失为"
-                   "真实状态）；缺板块不判断板块共振；趋势突破型"
-                   "与低位潜力型分别识别、评分逻辑独立，未分类"
-                   "候选不套用任一评分")
+                ("market", "市场", None),
+                ("discovered_at", "发现日期",
+                 lambda v: str(v)[:10] if v else MISSING),
+                ("inst_net", "机构净买入（元）", _p04_money),
+                ("trigger_condition", "触发原因", None),
+                ("source_id", "证据来源", None),
+                ("obtained_via", "获取方式", None),
+                ("is_new", "新候选",
+                 lambda v: MISSING if v is None
+                 else ("是" if v else "否")),
+                ("_verify_mark", "验证状态", None),
+            ])
+            if disc_rows:
+                with st.expander("A 区详情（原始字段：ID / 时间戳 / "
+                                 "证据 JSON 等内部字段）"):
+                    _show_rows(disc_rows)
+            st.caption("龙虎榜机构榜 / 席位 / 事件流 / 板块证据状态；"
+                       "机构影子筛选不入信号链（标注）；机构净买入"
+                       "是发现证据，不等于买入信号")
 
-    st.subheader("C 区 · 候选对照条与统一草稿出口")
-    res = _call(getattr(mt_q, "Q_RESEARCH", None), _CONN) \
-        if mt_q is not None else {"available": False}
-    review_rows = []
-    if not _unavailable(res, assets=("trial_db", "pool_work",
-                                     "pilot")):
-        review_rows = _rows(res, "rows", "candidates")
-        _res_in = _unwrap(res)
-        st.caption("正式晋升判定：%s｜%s"
-                   % (_val(_res_in, "judge_status") or MISSING,
-                      _val(_res_in, "judge_note") or MISSING))
-        st.caption("正式判定记录 %s 条｜%s｜%s"
-                   % (_p04_cell(_val(_res_in,
-                                      "formal_decisions")),
-                      _val(_res_in, "clean_semantics") or MISSING,
-                      _val(_res_in, "source_note") or MISSING))
-        _p04_show(review_rows, [
-            ("chain_id", "链", None),
-            ("candidate_id", "候选 ID", None),
-            ("verdict", "复核结论", None),
-            ("reviewer", "复核方", None),
-            ("reviewed_at", "复核时间",
-             lambda v: str(v)[:19] if v else MISSING),
-            ("discrepancies", "差异项数",
-             lambda v: MISSING if v is None
-             else (len(v) if isinstance(v, list) else v)),
-        ])
-        _pool_chains = {r.get("chain_id") for r in pool_rows
-                        if r.get("chain_id")}
-        _rev_chains = {r.get("chain_id") for r in review_rows
-                       if isinstance(r, dict) and r.get("chain_id")}
-        if _pool_chains and _rev_chains:
-            _inter = sorted(_pool_chains & _rev_chains)
-            _only_pool = sorted(_pool_chains - _rev_chains)
-            _only_rev = sorted(_rev_chains - _pool_chains)
-            st.markdown("**候选对照**：交集 %d（池内且已复核）"
-                        "｜池内未复核 %d｜复核不在池 %d"
-                        % (len(_inter), len(_only_pool),
-                           len(_only_rev)))
-            with st.expander("候选对照明细（交集 / 差集链清单）"):
-                st.write("交集：%s"
-                         % ("、".join(_inter) or "无"))
-                st.write("池内未复核：%s"
-                         % ("、".join(_only_pool) or "无"))
-                st.write("复核不在池：%s"
-                         % ("、".join(_only_rev) or "无"))
-        else:
-            st.write("候选对照：暂无可用数据（复核记录或候选池"
-                     "为空，不产出对照结论）")
-        st.caption("交集/差集、链状态见上表；评分 PROPOSAL、"
-                   "结论 INSUFFICIENT 如实呈现")
+    with st.expander("B 区 · 观察池筛选与校验（支撑证据层）", expanded=False):
+        _asset_notice("pool_work", "trial_db")
+        scr = _call(getattr(mt_q, "Q_SCREEN", None), _CONN) \
+            if mt_q is not None else {"available": False}
+        pool_rows = []
+        if not _unavailable(scr, assets=("pool_work", "trial_db")):
+            pool_rows = [dict(r) for r in _rows(scr, "rows", "results")
+                         if isinstance(r, dict)]
+            _scr_in = _unwrap(scr)
+            # A 区最新发现日事件的机构净买入按 candidate_id 关联到
+            # 候选行（仅当日有事件的候选有值，其余如实缺失）；派生
+            # 展示字段只存于本页副本，不回写后端返回对象之外。
+            _inst_by_cand = {}
+            for _e in disc_rows:
+                if isinstance(_e, dict) \
+                        and _e.get("candidate_id") is not None \
+                        and _e.get("inst_net") is not None:
+                    _inst_by_cand[_e["candidate_id"]] = _e["inst_net"]
+            for _r in pool_rows:
+                _r["_inst_latest"] = _inst_by_cand.get(
+                    _r.get("candidate_id"))
+                _r["_type_label"] = _P04_TYPE_LABELS.get(
+                    str(_r.get("opportunity_type")),
+                    _p04_cell(_r.get("opportunity_type")))
+                _r["_sector_label"] = _r.get("sector") or MISSING
+                _r["_completeness"] = _p04_completeness(_r)
+                _r["_review_label"] = _r.get("review_verdict") \
+                    or MISSING
+                _r["_evidence"] = _p04_evidence(_r)
+                _r["_verify_mark"] = _j1_mark(
+                    _j1_map, _r.get("candidate_id"),
+                    _r.get("chain_id"))
+                _tf = (_j1_map.get(_r.get("candidate_id")) or {}) \
+                    .get("tracking_facts") or {}
+                _r["_board_days"] = _tf.get("board_days")
+                _r["_inst_total"] = _tf.get("inst_net_total")
+                _r["_last_board"] = _tf.get("last_board_date")
+                _r["_chg"] = None
+
+            def _p04_filter(label, key, field):
+                opts = sorted({_r.get(field) for _r in pool_rows
+                               if _r.get(field) is not None})
+                if not opts:
+                    return None
+                return st.multiselect(label, opts, default=opts,
+                                      key=key)
+
+            _fc1, _fc2, _fc3, _fc4, _fc5, _fc6 = st.columns(6)
+            with _fc1:
+                _f_type = _p04_filter("机会类型", "b_f_type",
+                                      "_type_label")
+            with _fc2:
+                _f_sector = _p04_filter("所属板块", "b_f_sector",
+                                        "_sector_label")
+            with _fc3:
+                _f_state = _p04_filter("研究状态", "b_f_state",
+                                       "display_state")
+            with _fc4:
+                _f_comp = _p04_filter("数据完整性", "b_f_comp",
+                                      "_completeness")
+            with _fc5:
+                _f_ev = _p04_filter("机构发现证据", "b_f_ev",
+                                    "_evidence")
+            with _fc6:
+                _f_rev = _p04_filter("备料复核", "b_f_rev",
+                                     "_review_label")
+            shown = []
+            for _r in pool_rows:
+                if _f_type is not None \
+                        and _r.get("_type_label") not in _f_type:
+                    continue
+                if _f_sector is not None \
+                        and _r.get("_sector_label") not in _f_sector:
+                    continue
+                if _f_state is not None \
+                        and _r.get("display_state") not in _f_state:
+                    continue
+                if _f_comp is not None \
+                        and _r.get("_completeness") not in _f_comp:
+                    continue
+                if _f_ev is not None \
+                        and _r.get("_evidence") not in _f_ev:
+                    continue
+                if _f_rev is not None \
+                        and _r.get("_review_label") not in _f_rev:
+                    continue
+                shown.append(_r)
+            shown = _p04_sorted(shown)
+            st.caption("置顶与排序依据（均为候选行内真实字段）："
+                       "研究进度（研究中＞待验证＞新发现＞待备料＞"
+                       "观察中＞已归档）→ 行情日期新→旧 → 候选编号；"
+                       "机构净买入不参与排序（净买入≠买入信号）。"
+                       "筛选后 %d / 共 %d 个候选"
+                       % (len(shown), len(pool_rows)))
+            st.caption("备料复核（mf-review-1.1）：clean 仅表示"
+                       "备料落字与重算一致，不代表上游核验通过、"
+                       "不代表交易资格。")
+            if shown:
+                st.dataframe(pd.DataFrame(_p04_frame(shown, [
+                    # 实拍缺陷修复（2026-12-07）：代码/名称置于
+                    # 表首两列，交易员第一眼即可辨认标的；两列
+                    # 恒以字符串呈现（UI-08 全字符串口径，保
+                    # 前导零且与 pyarrow 序列化兼容）。
+                    ("symbol", "代码",
+                     lambda v: MISSING if v is None else str(v)),
+                    ("name", "名称",
+                     lambda v: MISSING if v is None else str(v)),
+                    ("chain_id", "链", None),
+                    ("_type_label", "机会类型", None),
+                    ("_inst_latest", "机构净买入·最新发现日（元）",
+                     _p04_money),
+                    ("_sector_label", "所属板块", None),
+                    ("latest_close", "最新收盘价",
+                     lambda v: MISSING if v is None else str(v)),
+                    ("_chg", "涨跌幅", None),
+                    ("data_date", "行情日期", None),
+                    ("_completeness", "完整性", None),
+                    ("display_state", "研究状态", None),
+                    ("decision", "研究决策", None),
+                    ("_review_label", "备料复核", None),
+                    ("_verify_mark", "验证状态", None),
+                    ("_board_days", "累计上榜天数", None),
+                    ("_inst_total", "机构累计净买入（元）", None),
+                    ("_last_board", "最近上榜日期", None),
+                ])), width="stretch")
+            elif pool_rows:
+                st.warning("筛选结果为空：候选数据存在（共 %d 个），"
+                           "当前筛选未匹配任何候选——与「暂无可用"
+                           "数据」不同，请调整筛选"
+                           % len(pool_rows))
+            else:
+                st.write("暂无可用数据")
+            st.caption("验证状态按 mf-tier-1.0 派生：本表为研究"
+                       "工作池，排序为研究进度序、不构成执行优先"
+                       "级；通过验证者只在本页顶部「执行参考清单」"
+                       "呈现，本表逐行如实标示。累计上榜天数 / "
+                       "机构累计净买入 / 最近上榜日期为背景证据，"
+                       "非资格条件（单一来源 inst_lhb_live，由发现"
+                       "事件派生，不参与资格判定）。")
+            st.caption("筛选口径：%s｜运行号：%s｜备料 asof：%s｜"
+                       "行情截至：%s｜发现截至：%s｜"
+                       "含备料三维质量与备料复核（mf-review-1.1）"
+                       "结果；评分 PROPOSAL（未冻结）"
+                       % (_val(_scr_in, "definition", "basis")
+                          or MISSING,
+                          _val(_scr_in, "run_id", "run_no") or MISSING,
+                          _val(_scr_in, "asof_date", "asof")
+                          or MISSING,
+                          _val(_scr_in, "bars_asof") or MISSING,
+                          _val(_scr_in, "events_asof") or MISSING))
+            st.caption("涨跌幅：观察池查询仅提供最新收盘、无前收"
+                       "对照，按规则不计算、不展示涨跌（整列缺失为"
+                       "真实状态）；缺板块不判断板块共振；趋势突破型"
+                       "与低位潜力型分别识别、评分逻辑独立，未分类"
+                       "候选不套用任一评分")
+
+    with st.expander("C 区 · 候选对照条与统一草稿出口（支撑证据层）", expanded=False):
+        res = _call(getattr(mt_q, "Q_RESEARCH", None), _CONN) \
+            if mt_q is not None else {"available": False}
+        review_rows = []
+        if not _unavailable(res, assets=("trial_db", "pool_work",
+                                         "pilot")):
+            review_rows = _rows(res, "rows", "candidates")
+            _res_in = _unwrap(res)
+            st.caption("正式晋升判定：%s｜%s"
+                       % (_val(_res_in, "judge_status") or MISSING,
+                          _val(_res_in, "judge_note") or MISSING))
+            st.caption("正式判定记录 %s 条｜%s｜%s"
+                       % (_p04_cell(_val(_res_in,
+                                          "formal_decisions")),
+                          _val(_res_in, "clean_semantics") or MISSING,
+                          _val(_res_in, "source_note") or MISSING))
+            # C 区复核表同类补齐（2026-12-07 实拍缺陷同批排查）：
+            # 复核行本身只有 chain/candidate_id、无代码/名称，
+            # 按 chain_id 从 B 区观察池行（候选原件）只读关联
+            # 代码/名称展示列；池内无对应行时如实缺失，不猜测。
+            _sym_by_chain = {}
+            for _r in pool_rows:
+                if isinstance(_r, dict) and _r.get("chain_id"):
+                    _sym_by_chain[_r["chain_id"]] = _r
+            for _e in review_rows:
+                if isinstance(_e, dict):
+                    _e["_verify_mark"] = _j1_mark(
+                        _j1_map, _e.get("candidate_id"),
+                        _e.get("chain_id"))
+                    _src = _sym_by_chain.get(_e.get("chain_id")) \
+                        or {}
+                    _e["_symbol"] = _src.get("symbol")
+                    _e["_name"] = _src.get("name")
+            _VERDICT_RANK = {"blocked_upstream": 0,
+                             "unreviewable": 1,
+                             "unexplained": 2,
+                             "explained": 3,
+                             "clean": 4}
+            _rev_sorted = sorted(
+                review_rows,
+                key=lambda r: _VERDICT_RANK.get(
+                    str(r.get("verdict")) if isinstance(r, dict)
+                    else "", 5)
+                if isinstance(r, dict) else 5)
+            _p04_show(_rev_sorted, [
+                ("chain_id", "链", None),
+                ("candidate_id", "候选 ID",
+                 lambda v: MISSING if v is None else str(v)),
+                ("_symbol", "代码",
+                 lambda v: MISSING if v is None else str(v)),
+                ("_name", "名称",
+                 lambda v: MISSING if v is None else str(v)),
+                ("verdict", "复核结论", None),
+                ("reviewer", "复核方", None),
+                ("reviewed_at", "复核时间",
+                 lambda v: str(v)[:19] if v else MISSING),
+                ("discrepancies", "差异项数",
+                 lambda v: MISSING if v is None
+                 else str(len(v) if isinstance(v, list) else v)),
+                ("_verify_mark", "验证状态", None),
+            ])
+            for _e in _rev_sorted:
+                if not isinstance(_e, dict):
+                    continue
+                with st.expander(
+                        "复核明细 · %s · %s"
+                        % (_e.get("chain_id") or MISSING,
+                           _e.get("verdict") or MISSING),
+                        expanded=False):
+                    _j1_show_review_items({
+                        "verdict": _e.get("verdict"),
+                        "reviewer": _e.get("reviewer"),
+                        "reviewed_at": _e.get("reviewed_at"),
+                        "asof_date": _val(_res_in, "asof_date",
+                                          "asof"),
+                        "items": _e.get("items"),
+                        "discrepancies": _e.get("discrepancies"),
+                    })
+            st.caption("复核结论 clean 仅表示备料落字与重算一致，"
+                       "不等于通过验证：本表各行验证状态按 "
+                       "mf-tier-1.0 派生另行标示。")
+            _pool_chains = {r.get("chain_id") for r in pool_rows
+                            if r.get("chain_id")}
+            _rev_chains = {r.get("chain_id") for r in review_rows
+                           if isinstance(r, dict) and r.get("chain_id")}
+            if _pool_chains and _rev_chains:
+                _inter = sorted(_pool_chains & _rev_chains)
+                _only_pool = sorted(_pool_chains - _rev_chains)
+                _only_rev = sorted(_rev_chains - _pool_chains)
+                st.markdown("**候选对照**：交集 %d（池内且已复核）"
+                            "｜池内未复核 %d｜复核不在池 %d"
+                            % (len(_inter), len(_only_pool),
+                               len(_only_rev)))
+                with st.expander("候选对照明细（交集 / 差集链清单）"):
+                    def _marked(chains):
+                        return "、".join(
+                            "%s（%s）" % (c, _j1_mark(_j1_map, c))
+                            for c in chains)
+                    st.write("交集：%s" % (_marked(_inter) or "无"))
+                    st.write("池内未复核：%s"
+                             % (_marked(_only_pool) or "无"))
+                    st.write("复核不在池：%s"
+                             % (_marked(_only_rev) or "无"))
+            else:
+                st.write("候选对照：暂无可用数据（复核记录或候选池"
+                         "为空，不产出对照结论）")
+            st.caption("交集/差集、链状态见上表；评分 PROPOSAL、"
+                       "结论 INSUFFICIENT 如实呈现")
     _asset_notice("pilot")
     st.markdown("**统一订单草稿出口（研究完成后）**")
     st.caption("草稿只代表研究后的草稿输出，不代表交易批准或"
@@ -1849,10 +2460,11 @@ if _PAGE == PAGES[3]:
 
         def _pick_label(_cid):
             _r = _by_chain.get(_cid) or {}
-            return "%s · %s %s（%s）" % (
+            return "%s · %s %s（%s｜%s）" % (
                 _cid, _r.get("symbol") or MISSING,
                 _r.get("name") or MISSING,
-                _r.get("display_state") or MISSING)
+                _r.get("display_state") or MISSING,
+                _j1_mark(_j1_map, _r.get("candidate_id"), _cid))
 
         sel_chain = st.selectbox(
             "选择候选（来自 B 区观察池）", list(_by_chain),

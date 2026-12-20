@@ -686,11 +686,85 @@ def _make_trial_exhibit(runtime_dir: Path, trial_path: Path) -> dict:
             "file_size": final.stat().st_size}
 
 
+# 模型交易库展品的必需表（与 terminal.datastate
+# ._MODEL_TABLES 同口径；本模块不反向依赖呈现层，落字对齐）
+_MODEL_REQUIRED_TABLES = ("fills", "positions", "paper_orders",
+                          "daily_report")
+
+
+def _make_model_exhibit(runtime_dir: Path, model_src: Path) -> dict:
+    """把模型交易库源（生产模型账本 db/sim.db）经 Backup
+    API 冻结为 model_exhibit.db（交付展品，与活库解耦；
+    源库只读打开、绝不写入，冻结不改变源库指纹）。冻结
+    后对展品施加 modeltrading migrate（幂等：补齐模型交易
+    表/列，与 modeltrading.db.init_trial_db 的播种口径
+    一致），再校验必需表在位与 integrity，并计算
+    data_asof（daily_report 最大日期、回退 fills 最大
+    日期，与 datastate.assess_model_db 同口径）。返回
+    provenance model 组字段取值：file/sha256/generated_at
+    （展品冻结时刻，服务器时间）/data_asof/file_size。
+    失败抛 DeliveryError/sqlite3.Error，由调用方按失败
+    契约处置。"""
+    model_src = Path(model_src)
+    if not model_src.exists():
+        raise DeliveryError("模型交易库源不存在：%s" % model_src)
+    tmp = runtime_dir / ("model_exhibit.db.tmp-%d" % os.getpid())
+    src = _open_ro(model_src)
+    try:
+        dst = sqlite3.connect(str(tmp))
+        try:
+            _do_backup(src, dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    try:
+        from market_first.modeltrading import db as mt_db
+        conn = sqlite3.connect(str(tmp))
+        try:
+            mt_db.migrate(conn)
+        finally:
+            conn.close()
+        conn = _open_ro(tmp)
+        try:
+            if not _integrity_ok(conn):
+                raise DeliveryError("模型展品 integrity_check "
+                                    "非 ok")
+            have = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE"
+                " type='table'")}
+            missing = [t for t in _MODEL_REQUIRED_TABLES
+                       if t not in have]
+            if missing:
+                raise DeliveryError("模型展品必需表缺失：%s"
+                                    % ", ".join(missing))
+            data_asof = conn.execute(
+                "SELECT MAX(date) FROM daily_report"
+            ).fetchone()[0]
+            if data_asof is None:
+                data_asof = conn.execute(
+                    "SELECT MAX(date) FROM fills").fetchone()[0]
+        finally:
+            conn.close()
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+    final = runtime_dir / "model_exhibit.db"
+    os.replace(tmp, final)
+    return {"file": "model_exhibit.db",
+            "sha256": sha256_file(final),
+            "generated_at": now_iso(),
+            "data_asof": data_asof,
+            "file_size": final.stat().st_size}
+
+
 def _write_provenance(runtime_dir: Path, meta: dict,
                       meta_path: Path, snapshot_path: Path,
                       target: Path, *,
                       pool_work_counts: dict = None,
                       trial_info: dict = None,
+                      model_info: dict = None,
                       generator_build: str = None,
                       delivery_id: str = None,
                       prev_snapshot_version=None) -> Path:
@@ -735,6 +809,14 @@ def _write_provenance(runtime_dir: Path, meta: dict,
         "trial_latest_run_at": (trial_info or {}).get(
             "latest_run_at"),
         "trial_file_size": (trial_info or {}).get("file_size"),
+        # ---- model 组（模型交易库展品；只增不改，无展品
+        # 信息时整组落 None 如实缺失，口径同 trial 组） ----
+        "model_file": (model_info or {}).get("file"),
+        "model_sha256": (model_info or {}).get("sha256"),
+        "model_generated_at": (model_info or {}).get(
+            "generated_at"),
+        "model_data_asof": (model_info or {}).get("data_asof"),
+        "model_file_size": (model_info or {}).get("file_size"),
         "delivery_id": delivery_id,
         "bundle_version": meta["version"],
         "prev_snapshot_version": prev_snapshot_version,
@@ -763,7 +845,8 @@ def _verify_db_counts(path: Path, expected: dict) -> None:
 def generate_work_copies(snapshot_path, meta_path, runtime_dir, *,
                          backup_progress=None,
                          allow_shared_runtime=False,
-                         generator_build=None) -> dict:
+                         generator_build=None,
+                         model_source=None) -> dict:
     """从快照生成试用工作副本（pool_work.db + trial.db）。
 
     - 快照先验：INVALID 直接拒绝，旧副本分毫不动。
@@ -773,6 +856,12 @@ def generate_work_copies(snapshot_path, meta_path, runtime_dir, *,
       落记录、返回 FAILED，异常不穿出。
     - trial.db：不存在才经 store.connect() 创建；已存在只验
       schema 在位，绝不覆盖（内含试用侧状态数据）。
+    - 模型交易库（可选）：调用方注入 model_source（生产
+      模型账本路径，本函数不设默认）时，在写 provenance
+      前把该库只读冻结为 model_exhibit.db 展品并落
+      provenance model 组；未注入时 model 组整组为 None、
+      本代不含模型库。冻结失败按失败契约返回 FAILED、
+      不写 provenance。
     - 任一步失败：清理临时文件、保留上一份有效副本、落
       failures.jsonl（记录本身失败则降级 stderr），返回
       FAILED（不抛给页面层崩溃）。
@@ -819,7 +908,8 @@ def generate_work_copies(snapshot_path, meta_path, runtime_dir, *,
         result = _generate_work_copies_impl(
             snapshot_path, meta_path, runtime_dir,
             backup_progress=backup_progress,
-            generator_build=generator_build)
+            generator_build=generator_build,
+            model_source=model_source)
     finally:
         lock.release()
     if result.get("status") == "OK":
@@ -841,7 +931,8 @@ def generate_work_copies(snapshot_path, meta_path, runtime_dir, *,
 
 def _generate_work_copies_impl(snapshot_path, meta_path, runtime_dir,
                                *, backup_progress=None,
-                               generator_build=None) -> dict:
+                               generator_build=None,
+                               model_source=None) -> dict:
     """generate_work_copies 的生成本体（归属校验与目录锁由
     wrapper 负责，本函数在锁内执行）。"""
     from market_first.terminal import store
@@ -987,6 +1078,32 @@ def _generate_work_copies_impl(snapshot_path, meta_path, runtime_dir,
         "status": "FROZEN", "path": str(runtime_dir / trial_info["file"]),
         "sha256": trial_info["sha256"],
         "latest_run_at": trial_info["latest_run_at"]}
+    # 模型交易库展品冻结（model 组身份链）：仅当调用方注入
+    # model_source（生产模型账本路径，本模块不设默认）时
+    # 执行；失败按失败契约返回 FAILED、不写 provenance
+    # （口径同 trial 展品）。未注入时 provenance model 组
+    # 整组落 None，本代 bundle 不含模型库（旧世代行为不变）。
+    model_info = None
+    if model_source is not None:
+        try:
+            model_info = _make_model_exhibit(runtime_dir,
+                                             model_source)
+        except Exception as e:
+            mtmp = runtime_dir / ("model_exhibit.db.tmp-%d"
+                                  % os.getpid())
+            if mtmp.exists():
+                mtmp.unlink()
+            record_failure_safe(fail_log, "workcopy",
+                                "模型展品冻结失败，旧工件保留：%s"
+                                % e)
+            result["status"] = "FAILED"
+            result["reason"] = "模型展品冻结失败：%s" % e
+            return result
+        result["model_exhibit"] = {
+            "status": "FROZEN",
+            "path": str(runtime_dir / model_info["file"]),
+            "sha256": model_info["sha256"],
+            "data_asof": model_info["data_asof"]}
     prev_version = _prev_provenance_version(runtime_dir)
     delivery_id = "d%d-%s-%s" % (
         v["meta"]["version"],
@@ -997,6 +1114,7 @@ def _generate_work_copies_impl(snapshot_path, meta_path, runtime_dir,
             runtime_dir, v["meta"], meta_path, snapshot_path,
             target, pool_work_counts=expected,
             trial_info=trial_info,
+            model_info=model_info,
             generator_build=generator_build,
             delivery_id=delivery_id,
             prev_snapshot_version=prev_version)

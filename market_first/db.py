@@ -1114,6 +1114,57 @@ def ensure_s3_schema(conn) -> None:
     conn.commit()
 
 
+# mf-judge-1.0 方案 A 实现批次（2026-12-07）新增结构：
+# rule_judgements —— 因子/策略级判定记录表。方案 A 是因子级
+# 判定（聚合一个因子账本的全部合格 forward 样本），与候选级
+# validation_decisions（candidate_id NOT NULL、逐候选一行）
+# 严格分开：本表以 (rule_id, rule_version, scope_key) 标识被判
+# 定的因子账本，sample_scope/metrics_json 保存样本构成与聚合
+# 指标（含最差单样本回撤与 ret_t20 分布），decision 只许
+# passed/not_passed/not_evaluable。判定记录 append-only：触发
+# 器禁止 UPDATE/DELETE，注册表其后变更不得改写历史判定。
+_JUDGE_TABLES_SQL = """
+CREATE TABLE IF NOT EXISTS rule_judgements (
+    id INTEGER PRIMARY KEY,
+    rule_id TEXT NOT NULL,
+    rule_version TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    sample_scope TEXT,
+    metrics_json TEXT DEFAULT '{}',
+    decision TEXT NOT NULL
+        CHECK (decision IN ('passed', 'not_passed',
+                            'not_evaluable')),
+    basis TEXT,
+    actor TEXT,
+    created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rule_judgements_rule
+    ON rule_judgements(rule_id, rule_version, scope_key);
+"""
+
+_JUDGE_TRIGGERS_SQL = """
+CREATE TRIGGER IF NOT EXISTS trg_judge_rule_judgements_no_update
+BEFORE UPDATE ON rule_judgements
+BEGIN
+    SELECT RAISE(ABORT, 'rule_judgements are historical records: UPDATE forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_judge_rule_judgements_no_delete
+BEFORE DELETE ON rule_judgements
+BEGIN
+    SELECT RAISE(ABORT, 'rule_judgements are historical records: DELETE forbidden');
+END;
+"""
+
+
+def ensure_judge_schema(conn) -> None:
+    """幂等补齐 judge 方案 A 结构：rule_judgements 表 + 索引 +
+    append-only 触发器。只建新表，绝不触碰既有表与既有行。"""
+    conn.executescript(_JUDGE_TABLES_SQL)
+    conn.executescript(_JUDGE_TRIGGERS_SQL)
+    conn.commit()
+
+
 def init_db(db_path: str | None = None) -> str:
     """建表（幂等）并返回实际库路径。"""
     path = _resolve(db_path)
@@ -1130,6 +1181,7 @@ def init_db(db_path: str | None = None) -> str:
         ensure_s2_quality_schema(conn)
         ensure_s2_ops_schema(conn)
         ensure_s3_schema(conn)
+        ensure_judge_schema(conn)
     finally:
         conn.close()
     return path

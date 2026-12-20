@@ -35,7 +35,13 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+    CST = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover - zoneinfo 缺失时的兜底
+    CST = timezone(timedelta(hours=8))
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAP_PATH = os.path.join(BASE, "config", "workbook_map.json")
@@ -94,6 +100,23 @@ def auto_regime(con, asof=None):
     return out
 
 
+def _parse_generated_at(raw):
+    """generated_at 按 Asia/Shanghai 显式解析（tz-aware）。
+
+    生成器（tools/build_workbook_map.py）按本地市场时区落字。
+    旧实现用 naive datetime.timestamp()，按进程本地时区解释：
+    同一份 stale 地图在 UTC 进程下判未过期、在 CST 进程下判过期，
+    门禁结果随 TZ 摇摆（2026-12-18 实测：test_env_current_real_baseline
+    在 TZ=UTC 通过、在 TZ=Asia/Shanghai 失败）。此处固定按 CST
+    解释，与锚文件 mtime（epoch 绝对时间）比较时不再依赖进程 TZ。
+    解析失败返回 None，由调用方按“不可解析”记 problem。"""
+    try:
+        naive = datetime.strptime(str(raw)[:19], "%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return None
+    return naive.replace(tzinfo=CST)
+
+
 def env_from_map(wmap, xlsx_path=None, auto=None, stock_last_date=None):
     """由 workbook_map dict + 自动计算结果判定环境态（fail-closed）。
 
@@ -101,8 +124,9 @@ def env_from_map(wmap, xlsx_path=None, auto=None, stock_last_date=None):
     字段判定，对账记 reconciled=None）；stock_last_date 为个股市场
     最新交易日（过期判定：指数最新日落后于它 → 数据过期 → 降级）。
     xlsx_path 用于映射过期判定：母板文件 mtime 晚于 map 的
-    generated_at → 映射已过期 → 降级。xlsx 不存在时不以此判过期
-    （部署环境可能只有 map），但字段缺失仍降级。"""
+    generated_at → 映射已过期 → 降级。generated_at 约定为
+    Asia/Shanghai wall-clock，与锚 mtime 比较不依赖进程 TZ。
+    xlsx 不存在时不以此判过期（部署环境可能只有 map），但字段缺失仍降级。"""
     if not wmap or not isinstance(wmap, dict):
         return _degraded(["workbook_map 缺失或不可读"])
     fields = {
@@ -119,18 +143,17 @@ def env_from_map(wmap, xlsx_path=None, auto=None, stock_last_date=None):
     gen_raw = wmap.get("generated_at")
     gen_dt = None
     if gen_raw:
-        try:
-            gen_dt = datetime.strptime(str(gen_raw)[:19], "%Y-%m-%d %H:%M:%S")
-        except ValueError:
+        gen_dt = _parse_generated_at(gen_raw)
+        if gen_dt is None:
             problems.append("workbook_map generated_at 不可解析（%s）" % gen_raw)
     else:
         problems.append("workbook_map 缺 generated_at")
     xp = xlsx_path or default_xlsx_path()
     if gen_dt is not None and xp and os.path.exists(xp):
-        if os.path.getmtime(xp) > gen_dt.timestamp() + 1:
+        xlsx_dt = datetime.fromtimestamp(os.path.getmtime(xp), tz=CST)
+        if xlsx_dt > gen_dt + timedelta(seconds=1):
             problems.append("母板映射已过期：母板文件更新于 %s，映射生成于 %s"
-                            % (datetime.fromtimestamp(
-                                os.path.getmtime(xp)).strftime("%Y-%m-%d %H:%M:%S"),
+                            % (xlsx_dt.strftime("%Y-%m-%d %H:%M:%S"),
                                gen_raw))
     # ---- 三字段 ----
     b31 = fields["b31"].get("value")

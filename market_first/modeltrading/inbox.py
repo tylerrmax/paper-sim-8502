@@ -12,16 +12,22 @@ def seed_from_production(prod_db_path, trial_conn=None):
     prod = sqlite3.connect('file:%s?mode=ro' % prod_db_path, uri=True)
     prod.row_factory = sqlite3.Row
     inserted = 0
-    rows = prod.execute(
-        "SELECT s.date, s.account, s.symbol, s.side, s.price FROM approvals a"
-        " JOIN signals s ON s.date=a.date AND s.account=a.account AND s.symbol=a.symbol AND s.side=a.side"
-        " WHERE a.decision='skipped'").fetchall()
-    items = [(r['date'], r['account'], r['symbol'], r['side'], r['price'], '信号被跳过（skipped）') for r in rows]
+    # 优先级：NAMED（人工点名的数量缺失信号）先插，INSERT OR IGNORE 按
+    # source_key 去重——重叠行保留更具体的 NAMED_REASON，不被通用
+    # “信号被跳过”覆盖。2026-12-08 夜跑将 688305 2026-12-01 BUY 改标
+    # skipped 后，旧顺序（skipped 先插）会使该行原因被通用原因吞掉，
+    # 门禁 test_inbox_seed_and_dispose 在原因断言处失败实证。
+    named_items = []
     for sym, side, price, d in NAMED:
         r = prod.execute("SELECT date, account, symbol, side, price FROM signals WHERE symbol=? AND side=? AND price=? AND date=?",
                          (sym, side, price, d)).fetchone()
         if r:
-            items.append((r['date'], r['account'], r['symbol'], r['side'], r['price'], NAMED_REASON))
+            named_items.append((r['date'], r['account'], r['symbol'], r['side'], r['price'], NAMED_REASON))
+    rows = prod.execute(
+        "SELECT s.date, s.account, s.symbol, s.side, s.price FROM approvals a"
+        " JOIN signals s ON s.date=a.date AND s.account=a.account AND s.symbol=a.symbol AND s.side=a.side"
+        " WHERE a.decision='skipped'").fetchall()
+    items = named_items + [(r['date'], r['account'], r['symbol'], r['side'], r['price'], '信号被跳过（skipped）') for r in rows]
     for d, acct, sym, side, price, reason in items:
         key = '%s|%s|%s|%s' % (d, acct, sym, side)
         cur = conn.execute(
@@ -53,7 +59,8 @@ def dispose(conn, item_id, action, actor, reason=None, order_params=None):
     if action == 'TO_ORDER':
         from .orders import OrderService, GateCtx
         p = dict(order_params or {})
-        gate_ctx = p.pop('gate_ctx', None) or GateCtx(now=datetime.now())
+        # D2-UI-07 R4：无显式 gate_ctx 时显式 fail-closed，不得默认放行
+        gate_ctx = p.pop('gate_ctx', None) or GateCtx(now=datetime.now(), env_allows_buy=False)
         svc = OrderService(conn, gate_ctx)
         res = svc.create_order(account=p.get('account', item['account']), symbol=item['symbol'],
                                side=item['side'], order_type=p.get('order_type', 'LIMIT'),

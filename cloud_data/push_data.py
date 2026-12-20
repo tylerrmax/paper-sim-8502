@@ -84,19 +84,29 @@ def _log(runtime_dir: Path, event: dict) -> None:
 def run(runtime_dir, snapshots_dir, bundle_dir, *,
         remote_dir=None, plan_only=False,
         config: DataChannelConfig = None,
-        generator_build=None, after_lhb=False) -> dict:
+        generator_build=None, after_lhb=False,
+        pilot_dir=None) -> dict:
     """组装 → 门禁 → （计划 | 本地模拟仓推送）全链。
 
     门禁不过：零推送、返回 status=GATE_REJECTED。
     plan_only：返回推送计划（目标仓/前缀/文件数/总字节），
     不接触任何传输。remote_dir：LocalDirTransport 模拟仓
-    实推（隔离实测路径）。
+    实推（隔离实测路径）。pilot_dir：试点档案源目录，未
+    指定时按 paths.PILOT_DIR 自动解析（本地 goals 下试点
+    目录）；源缺失时本代不含试点档案（见 bundle 组装），
+    不阻断交付。
     """
     runtime_dir = Path(runtime_dir)
     config = config or DataChannelConfig.from_env()
+    if pilot_dir is None:
+        try:
+            from market_first.terminal import paths as _paths
+            pilot_dir = _paths.PILOT_DIR
+        except Exception:
+            pilot_dir = None
     asm = bundle_mod.assemble_bundle(
         runtime_dir, snapshots_dir, bundle_dir,
-        generator_build=generator_build)
+        generator_build=generator_build, pilot_dir=pilot_dir)
     _log(runtime_dir,
          {"event": "assemble", "status": asm["status"],
           "snapshot_version": asm.get("snapshot_version"),
@@ -120,7 +130,8 @@ def run(runtime_dir, snapshots_dir, bundle_dir, *,
             "snapshot_version": manifest["snapshot_version"],
             "files": len(manifest["files"]), "bytes": total}
     if plan_only or remote_dir is None:
-        return {"status": "PLANNED", "plan": plan, "gate": gate}
+        return {"status": "PLANNED", "plan": plan, "gate": gate,
+                "pilot_note": asm.get("pilot_note")}
     transport = bundle_mod.LocalDirTransport(remote_dir)
     pushed = bundle_mod.push_bundle(
         bundle_dir, transport, prefix=config.prefix)
@@ -130,7 +141,7 @@ def run(runtime_dir, snapshots_dir, bundle_dir, *,
                 pushed.get("reason"), "push": pushed,
                 "plan": plan}
     return {"status": "PUSHED", "plan": plan, "push": pushed,
-            "gate": gate}
+            "gate": gate, "pilot_note": asm.get("pilot_note")}
 
 
 def main(argv=None) -> int:
@@ -147,12 +158,16 @@ def main(argv=None) -> int:
                          "仅留痕，无行为差异，调度未启用）")
     ap.add_argument("--generator-build",
                     default=os.environ.get("CD_GENERATOR_BUILD"))
+    ap.add_argument("--pilot-dir",
+                    help="试点档案源目录（缺省按 paths.PILOT_DIR "
+                         "自动解析）")
     args = ap.parse_args(argv)
     out = run(args.runtime, args.snapshots, args.bundle_dir,
               remote_dir=args.remote_dir,
               plan_only=args.plan_only,
               generator_build=args.generator_build,
-              after_lhb=args.after_lhb)
+              after_lhb=args.after_lhb,
+              pilot_dir=args.pilot_dir)
     print(json.dumps(out, ensure_ascii=False, indent=2,
                      default=str))
     return 0 if out["status"] in ("PUSHED", "PLANNED") else 2

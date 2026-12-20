@@ -7,7 +7,10 @@ from .db import TERMINAL, get_meta, log_event
 
 @dataclass
 class GateCtx:
-    env_allows_buy: bool = True
+    # D2-UI-07 R4：默认值 fail-closed——未显式由实测 regime 供值时一律禁开，
+    # 不得「缺失=允许」。正式路径（live_cycle regime 正式路径、app
+    # _make_gate_ctx）均显式传值，允许时显式 True，不依赖本默认值。
+    env_allows_buy: bool = False
     circuit_breaker: bool = False
     stop_broken: set = field(default_factory=set)
     high_vol: set = field(default_factory=set)
@@ -63,7 +66,7 @@ class OrderService:
     def _gate_reason(self, kw):
         if kw['side'] != 'BUY':
             return None
-        if not _gc(self.gate_ctx, 'env_allows_buy', True):
+        if not _gc(self.gate_ctx, 'env_allows_buy', False):
             return '环境闸禁开：禁止新开仓'
         if kw['symbol'] in (_gc(self.gate_ctx, 'stop_broken', set()) or set()):
             return '破母板止损：禁止买入'

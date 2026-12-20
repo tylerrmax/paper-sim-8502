@@ -1,7 +1,7 @@
 {
-  "source": "量化交易执行版-滚动锚-20261203.xlsx",
-  "generated_at": "2026-12-03 05:27:52",
-  "source_sha256": "f9e25f6a8019c93ab7b0de5f77aeb185cc41946f8aac4d549cb338f16c385d0b",
+  "source": "量化交易执行版-滚动锚-20261208.xlsx",
+  "generated_at": "2026-12-18 22:00:59",
+  "source_sha256": "5cda9f55abab50522be017359ae15ab48d0c3348abd0dee1fa4909a4435ffb74",
   "b31_manual": {
     "label": "大盘指数站上20日线",
     "cell": "参数设置!B31",

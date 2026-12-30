@@ -56,8 +56,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 from cloud_data import bundle as bundle_mod
@@ -413,7 +415,12 @@ def pull_bundle(runtime_dir=None, *, config: dict = None,
             snapshot_version=cur_manifest.get(
                 "snapshot_version"))
     # 4) 逐文件下载到 staging（中断不留半成品）
-    staging = runtime / (".pull-staging-%d" % os.getpid())
+    # staging 目录每次唯一（PID+线程+uuid）：Streamlit 多会话
+    # 同进程共享 PID，并发拉取共用 ".pull-staging-<pid>" 会互
+    # 相 rmtree/os.replace 致对方文件消失（Errno 2 落位失败）。
+    staging = runtime / (".pull-staging-%d-%d-%s"
+                         % (os.getpid(), threading.get_ident(),
+                            uuid.uuid4().hex[:12]))
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)

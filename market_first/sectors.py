@@ -46,14 +46,34 @@ UNKNOWN = "UNKNOWN"
 
 _DEFAULT_MAP_PATH = (Path(__file__).resolve().parent.parent
                      / "config" / "workbook_map.json")
+# P4 回退映射：正式池申万行业分类（config/sector_map_pool.json）。
+# 由 P3 板块丰富化脚本（hidden_files/p3_sector_enrich_20261230.py）
+# 经 akshare stock_industry_clf_hist_sw 批量取数生成；文件不存在
+# 时回退静默不可用（lookup 记 UNKNOWN），不伪造、不抛错。
+# 回退条目格式：symbols[symbol] = {"sector_label": <申万三级行业
+# 代码>, "sector_formal_industry": <同代码>}。代码即分组键，
+# 中文名称另行解析。
+_DEFAULT_FALLBACK_MAP_PATH = (Path(__file__).resolve().parent.parent
+                              / "config" / "sector_map_pool.json")
 
 
 class SectorMap:
-    """母板板块映射（只读加载 + provenance）。"""
+    """母板板块映射（只读加载 + provenance）。
 
-    def __init__(self, map_path: str | Path | None = None):
+    主映射为母板 config/workbook_map.json；未命中时回退到正式池
+    申万映射 config/sector_map_pool.json（若文件存在）。回退命中
+    的 sector_formal_industry 为申万三级行业代码（标准行业），
+    sector_manual_label 同为该代码（分组键，名称未解析）。
+    """
+
+    def __init__(self, map_path: str | Path | None = None,
+                 fallback_map_path: str | Path | None = None):
         self.map_path = Path(map_path) if map_path else _DEFAULT_MAP_PATH
+        self.fallback_map_path = (
+            Path(fallback_map_path) if fallback_map_path
+            else _DEFAULT_FALLBACK_MAP_PATH)
         self._symbols: dict = {}
+        self._fallback_symbols: dict = {}
         self.provenance: dict = {
             "mapping_file": str(self.map_path),
             "mapping_file_sha256": None,
@@ -63,7 +83,17 @@ class SectorMap:
             "mapping_loaded": False,
             "mapping_error": None,
         }
+        self.fallback_provenance: dict = {
+            "mapping_file": str(self.fallback_map_path),
+            "mapping_file_sha256": None,
+            "mapping_source_declared": None,
+            "mapping_generated_at": None,
+            "mapping_loaded": False,
+            "mapping_error": None,
+            "coverage": None,
+        }
         self._load()
+        self._load_fallback()
 
     def _load(self) -> None:
         try:
@@ -91,6 +121,36 @@ class SectorMap:
             "mapping_loaded": True,
         })
 
+    def _load_fallback(self) -> None:
+        """加载正式池申万回退映射（P4）。文件不存在或损坏时静默
+        不可用（mapping_loaded=False），lookup 回退记 UNKNOWN，
+        不抛错、不伪造。"""
+        try:
+            raw = self.fallback_map_path.read_bytes()
+        except OSError as e:
+            self.fallback_provenance["mapping_error"] = (
+                "fallback mapping file unreadable: %s" % (e,))
+            return
+        self.fallback_provenance["mapping_file_sha256"] = (
+            hashlib.sha256(raw).hexdigest())
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            symbols = data.get("symbols")
+            if not isinstance(symbols, dict):
+                raise ValueError("fallback mapping has no symbols dict")
+        except (ValueError, UnicodeDecodeError) as e:
+            self.fallback_provenance["mapping_error"] = (
+                "fallback mapping file malformed: %s" % (e,))
+            return
+        self._fallback_symbols = symbols
+        self.fallback_provenance.update({
+            "mapping_source_declared": data.get("source"),
+            "mapping_generated_at": (
+                data.get("fetched_at") or data.get("generated_at")),
+            "mapping_loaded": True,
+            "coverage": data.get("coverage"),
+        })
+
     def lookup(self, symbol: str) -> dict:
         """单标的归属。返回四类口径分字段（SEC-P5-01）：
         sector_manual_label（人工观察分类，即母板
@@ -105,6 +165,35 @@ class SectorMap:
         entry = self._symbols.get(sym) if self.provenance[
             "mapping_loaded"] else None
         if entry is None:
+            # P4 回退：主映射未命中时查正式池申万映射。
+            fb = (self._fallback_symbols.get(sym)
+                  if self.fallback_provenance["mapping_loaded"] else None)
+            if fb is not None:
+                code = (fb.get("sector_label")
+                        or fb.get("sector_formal_industry") or UNKNOWN)
+                return {
+                    "sector_industry": code,
+                    "sector_manual_label": code,
+                    "sector_label_kind": "formal_industry",
+                    "sector_formal_industry": code,
+                    "sector_concept": UNKNOWN,
+                    "sector_theme_tag": None,
+                    "matched": True,
+                    "evidence": {
+                        "matched": True,
+                        "reason": "pool fallback mapping "
+                                  "(Shenwan industry code)",
+                        "sector_label_kind": "formal_industry",
+                        "sector_categories": {
+                            "formal_industry": code,
+                            "concept_sector": UNKNOWN,
+                            "theme_tag": None,
+                            "manual_observation": code,
+                        },
+                        "raw_entry": dict(fb),
+                        "provenance": dict(self.fallback_provenance),
+                    },
+                }
             return {
                 "sector_industry": UNKNOWN,
                 "sector_manual_label": UNKNOWN,

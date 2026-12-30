@@ -1,12 +1,12 @@
 {
-  "source": "量化交易执行版-滚动锚-20261208.xlsx",
-  "generated_at": "2026-12-18 22:00:59",
-  "source_sha256": "5cda9f55abab50522be017359ae15ab48d0c3348abd0dee1fa4909a4435ffb74",
+  "source": "量化交易执行版-滚动锚-20261223.xlsx",
+  "generated_at": "2026-12-23 19:39:13",
+  "source_sha256": "a1dd3cbb6eda8b21044624719a3fe3599e4c266e9566a1e2c88036d8794bb6fb",
   "b31_manual": {
     "label": "大盘指数站上20日线",
     "cell": "参数设置!B31",
-    "raw": "是",
-    "value": true
+    "raw": "否",
+    "value": false
   },
   "gate_b79": {
     "label": "未放行时允许新开/接回买入",

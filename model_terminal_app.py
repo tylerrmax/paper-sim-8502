@@ -1191,9 +1191,21 @@ def _p2_row(r):
 
 def _p2_watch_conn():
     """观察跟踪写连接（与 04 研究链写操作同库同路径）。"""
+    global term_store
     if term_store is None:
         return None
     try:
+        # Streamlit 重跑可能继续持有更新前导入的模块。仅在所需接口
+        # 缺失时重载，避免页面使用旧版存储接口。
+        required = ("connect", "list_watch", "add_watch", "update_watch",
+                    "archive_watch", "save_daily_changes", "latest_decisions")
+        if any(not callable(getattr(term_store, name, None))
+               for name in required):
+            import importlib
+            term_store = importlib.reload(term_store)
+        if any(not callable(getattr(term_store, name, None))
+               for name in required):
+            return None
         from market_first.terminal import paths as _tp
         return term_store.connect(_tp.trial_db_path())
     except Exception:  # noqa: BLE001
@@ -2840,7 +2852,11 @@ if _PAGE == PAGES[3]:
             _flash = st.session_state.pop("w_p2_watch_flash", None)
             if _flash:
                 st.success(_flash)
-            _watch_rows = term_store.list_watch(_wconn)
+            try:
+                _watch_rows = term_store.list_watch(_wconn)
+            except Exception:  # noqa: BLE001
+                st.write("观察清单暂不可用。")
+                _watch_rows = []
             if _watch_rows:
                 st.dataframe(pd.DataFrame([
                     {"链": w.get("chain_id") or MISSING,

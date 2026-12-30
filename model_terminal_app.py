@@ -454,14 +454,15 @@ def _data_source_notice(status):
         (_val(status, "ledger_asof")
          if isinstance(status, dict) else None) or MISSING)
     if env_path:
-        return ("info", "数据来源：模型交易库（环境变量指定）%s｜"
-                "文件更新 %s｜%s"
-                % (path or MISSING, mtime or MISSING, dates))
+        return ("info",
+                "数据来源：模型交易库（环境变量指定）｜%s" % dates,
+                "路径：%s｜文件更新 %s"
+                % (path or MISSING, mtime or MISSING))
     return ("warning",
-            "⚠️ 数据来源：仓库内试用副本（未设置 PAPER_SIM_MODEL_DB"
-            " 时的默认回退）%s｜文件更新 %s｜%s——此副本可能陈旧，"
-            "勿与生产库混同"
-            % (path or MISSING, mtime or MISSING, dates))
+            "⚠️ 数据来源：仓库内试用副本——此副本可能陈旧，"
+            "勿与生产库混同｜%s" % dates,
+            "默认回退（未设置 PAPER_SIM_MODEL_DB）｜路径：%s｜"
+            "文件更新 %s" % (path or MISSING, mtime or MISSING))
 
 
 def _build_info():
@@ -484,8 +485,6 @@ def _build_info():
 
 def render_status_bar(status, gate):
     st.markdown("### 全局状态栏")
-    st.caption("行情五态图例：🟢 实时｜🟡 延迟｜🟠 过期｜"
-               "🔴 断流｜⚫ 停牌/休市｜⚪ 未观测（无行情输入）")
     if not isinstance(status, dict) or \
             status.get("available") is False:
         st.error("🔴 状态取数失败（断流）：%s"
@@ -530,8 +529,7 @@ def render_status_bar(status, gate):
                 cols[i].error("行情%s：该市场数据不可信，"
                               "相关下单已禁用" % state)
             elif not observed:
-                cols[i].warning("⚪ 行情未观测：网页进程尚无行情"
-                                "输入，五态为无据默认，不作实时依据")
+                cols[i].warning("⚪ 行情未观测")
     else:
         st.error("🔴 行情五态：缺失（状态服务无返回）——"
                  "按断流呈现，下单禁用")
@@ -542,7 +540,7 @@ def render_status_bar(status, gate):
         # （None 按未触发构造下单口径），呈现与该有效口径一致
         # 并注明来源，不再只显缺失（查验 F-4）。仅改呈现文字，
         # GateCtx 构造与下单逻辑零改动。
-        cb_txt = "未触发（页面下单口径，无独立熔断观测）"
+        cb_txt = "未触发"
     else:
         cb_txt = "已触发" if cb else "未触发"
     ds = status.get("data_sources") if isinstance(status, dict) \
@@ -567,39 +565,45 @@ def render_status_bar(status, gate):
         if bi else MISSING
     st.markdown(
         "门禁环境态：**%s**｜熔断态：**%s**｜数据源：%s｜"
-        "模型/参数版本：**%s**｜构建版本：**%s**｜"
         "数据截至：行情 %s ／ 账本末笔成交 %s ／ 日报截至 %s｜"
         "闸门联动：%s"
         % (env_txt, cb_txt,
            ds_txt,
-           FILL_MODEL_VERSION, bi_txt,
            _val(status, "quote_asof", "asof_quote") or MISSING,
            _val(status, "ledger_asof", "asof_ledger") or MISSING,
            _val(status, "daily_report_asof") or MISSING,
            _val(status, "gate_linkage", "linkage") or MISSING))
+    # 状态栏技术细节（模型/参数版本、构建版本、数据源路
+    # 径、拉取仓/分支/前缀/凭证/内容摘要）统一收进下方
+    # 「详情」折叠，默认不展开；默认视图只留数字/清单/
+    # 状态/动作（2026-12-29 去文字堆叠）。
+    _details = ["行情五态图例：🟢 实时｜🟡 延迟｜🟠 过期｜"
+                "🔴 断流｜⚫ 停牌/休市｜⚪ 未观测（无行情输入）",
+                "模型/参数版本：%s｜构建版本：%s"
+                % (FILL_MODEL_VERSION, bi_txt)]
     notice = _data_source_notice(status)
     if notice is not None:
         if notice[0] == "warning":
             st.warning(notice[1])
         else:
             st.caption(notice[1])
+        if len(notice) > 2 and notice[2]:
+            _details.append(notice[2])
     if gate.get("env_note"):
         st.error("🔴 %s" % gate["env_note"])
     pull = globals().get("_PULL")
     if isinstance(pull, dict) and pull.get("status"):
-        # 远端拉取行（2026-12-06 接线批）：与数据资产六态
-        # 并列呈现，只含无值信息（仓/分支/前缀/凭证在位
-        # 布尔），token 值绝不出现；色 + 文字双标，失败
-        # 态如实红标、空态/无凭证黄标，不冒充已拉取。
+        # 远端拉取行短式（2026-12-06 接线批，2026-12-29
+        # 去文字堆叠）：常驻状态 + 交付 ID；detail 只在有
+        # 实值时跟行（失败原因不藏）；仓/分支/前缀/凭证
+        # 在位/内容摘要/拉取时刻收进「详情」。token 值绝
+        # 不出现；色 + 文字双标，失败态如实红标、空态/
+        # 无凭证黄标，不冒充已拉取。
         pstatus = pull["status"]
-        pline = ("远端拉取：**%s**｜%s｜拉取时刻：%s｜仓：%s｜"
-                 "分支：%s｜前缀：%s｜凭证在位：%s"
-                 % (pstatus, pull.get("detail") or MISSING,
-                    pull.get("at") or MISSING,
-                    pull.get("repo") or MISSING,
-                    pull.get("branch") or MISSING,
-                    pull.get("prefix") or MISSING,
-                    "是" if pull.get("token_present") else "否"))
+        _pdetail = pull.get("detail") or MISSING
+        pline = "远端拉取：**%s**" % pstatus
+        if _pdetail != MISSING:
+            pline += "｜%s" % _pdetail
         # 交付身份（2026-12-06 正式池修复批）：只读已落位
         # provenance/交付清单的实读值（datastate
         # .delivery_identity，两源一致才给出），便于页面上
@@ -615,13 +619,25 @@ def render_status_bar(status, gate):
         _dig = (_ident or {}).get("content_digest") or MISSING
         if _dig != MISSING and len(str(_dig)) > 16:
             _dig = str(_dig)[:16] + "…"
-        pline += "｜交付：%s｜内容摘要：%s" % (_did, _dig)
+        pline += "｜交付：%s" % _did
+        _details.append(
+            "远端拉取详情：拉取时刻：%s｜仓：%s｜分支：%s｜"
+            "前缀：%s｜凭证在位：%s｜内容摘要：%s"
+            % (pull.get("at") or MISSING,
+               pull.get("repo") or MISSING,
+               pull.get("branch") or MISSING,
+               pull.get("prefix") or MISSING,
+               "是" if pull.get("token_present") else "否",
+               _dig))
         if pstatus in ("FETCH_FAILED", "REJECTED", "TORN_NO_PREV"):
             st.error("🔴 " + pline)
         elif pstatus in ("NO_CREDENTIALS", "REMOTE_MISSING"):
             st.warning("🟡 " + pline)
         else:
             st.markdown("🟢 " + pline)
+    with st.expander("详情", expanded=False):
+        for _d in _details:
+            st.caption(_d)
     st.divider()
 
 
@@ -938,7 +954,7 @@ def _j1_env_line(status):
         if allows is not None:
             return "环境：状态服务实测——%s" % (
                 "允许新开仓" if allows else "禁止新开仓")
-    return "环境：—缺失—（未取得实测，不作判断依据）"
+    return "环境：—缺失—"
 
 
 def _j1_member_row(m):
@@ -1960,21 +1976,17 @@ def _p04_draft_blockers(row, research_ok):
     if not row or not row.get("chain_id") \
             or row.get("candidate_id") is None \
             or not row.get("symbol"):
-        blockers.append("候选身份不完整（链 ID / 候选 ID / "
-                        "代码缺失，身份无法核验）")
+        blockers.append("候选身份不完整")
         return blockers
     if row.get("brief_status") is None:
-        blockers.append("备料未生成（备料关联缺失，链路不完整）")
+        blockers.append("备料未生成")
     if not research_ok:
-        blockers.append("研究档案未建立（研究链未完成，"
-                        "未经研究验证）")
+        blockers.append("研究档案未建立")
     dec = row.get("decision")
     if dec == "watch":
-        blockers.append("当前研究决策为观察（watch）："
-                        "观察不转交易指令")
+        blockers.append("研究决策：观察")
     elif dec == "drop":
-        blockers.append("当前研究决策为放弃（drop）："
-                        "已归档候选不生成草稿")
+        blockers.append("研究决策：放弃")
     return blockers
 
 
@@ -2003,16 +2015,18 @@ if _PAGE == PAGES[3]:
         _env_icon = "🔴"
     else:
         _env_icon = "🟢"
-    st.markdown("%s **环境与状态**：%s｜数据截至：发现 %s / "
+    st.markdown("%s %s｜数据截至：发现 %s / "
                 "备料 %s / 行情 %s"
                 % (_env_icon, _env_txt,
                    _p04_cell(_dd.get("events")),
                    _p04_cell(_dd.get("briefs_asof")),
                    _p04_cell(_dd.get("bars"))))
-    st.subheader("执行参考清单 · 口径 mf-tier-1.0")
+    st.subheader("执行参考清单")
+    with st.expander("详情", expanded=False):
+        st.caption("口径 mf-tier-1.0")
     _asset_notice("pool_work", "trial_db")
     if not _unavailable(_lad, assets=("pool_work", "trial_db")):
-        st.caption("不是买入信号，不生成订单。")
+        st.caption("非买入信号")
         _mem = _lad.get("members") or []
         if _mem:
             st.dataframe(
@@ -2037,8 +2051,7 @@ if _PAGE == PAGES[3]:
                     _j1_show_review_items(
                         (_m.get("refs") or {}).get("review_detail"))
         else:
-            st.markdown("**当前 0 只。** 没有候选走完验证链并"
-                        "通过验证——这是合法结果，不是故障。")
+            st.markdown("**当前 0 只。**")
             _blk = None
             if (_cnt.get("discovered") or 0) > 0 and not \
                     _cnt.get("research_complete"):
@@ -2060,9 +2073,8 @@ if _PAGE == PAGES[3]:
                 _top_s = "、".join(
                     "%s ×%d" % kv for kv in sorted(
                         _top.items(), key=lambda kv: -kv[1])[:2])
-                st.markdown("验证链堵点在 **%s**（主要卡点：%s；"
-                            "逐只见下方剔除名单）"
-                            % (_blk, _top_s or MISSING))
+                st.markdown("卡点：%s"
+                            % (_top_s or MISSING))
             _pn = _lad.get("pilot_note")
             if isinstance(_pn, dict) and _pn.get("point"):
                 st.caption("最近到期：%s %s 于 %s（%s）"
@@ -2085,8 +2097,8 @@ if _PAGE == PAGES[3]:
         } for e in _lad.get("candidates") or []
             if isinstance(e, dict) and not e.get("member")]
         if _rej_rows:
-            with st.expander("剔除名单（每只未入选标的的卡点"
-                             "，共 %d 只）" % len(_rej_rows)):
+            with st.expander("剔除名单（共 %d 只）"
+                             % len(_rej_rows)):
                 _p04_show(_rej_rows, [
                     ("chain_id", "链", None),
                     ("symbol", "代码", None),
@@ -2130,7 +2142,7 @@ if _PAGE == PAGES[3]:
                    if _cnt.get("members") is not None
                    else MISSING))
 
-    with st.expander("A 区 · 市场发现与机构证据（支撑证据层）", expanded=False):
+    with st.expander("A 区 · 市场发现与机构证据", expanded=False):
         _asset_notice("pool_work", "formal_pool")
         disc = _call(getattr(mt_q, "Q_DISCOVERY", None), _CONN) \
             if mt_q is not None else {"available": False}
@@ -2182,7 +2194,7 @@ if _PAGE == PAGES[3]:
                        "机构影子筛选不入信号链（标注）；机构净买入"
                        "是发现证据，不等于买入信号")
 
-    with st.expander("B 区 · 观察池筛选与校验（支撑证据层）", expanded=False):
+    with st.expander("B 区 · 观察池筛选与校验", expanded=False):
         _asset_notice("pool_work", "trial_db")
         scr = _call(getattr(mt_q, "Q_SCREEN", None), _CONN) \
             if mt_q is not None else {"available": False}
@@ -2338,7 +2350,7 @@ if _PAGE == PAGES[3]:
                        "与低位潜力型分别识别、评分逻辑独立，未分类"
                        "候选不套用任一评分")
 
-    with st.expander("C 区 · 候选对照条与统一草稿出口（支撑证据层）", expanded=False):
+    with st.expander("C 区 · 候选对照条与统一草稿出口", expanded=False):
         res = _call(getattr(mt_q, "Q_RESEARCH", None), _CONN) \
             if mt_q is not None else {"available": False}
         review_rows = []
@@ -2447,11 +2459,12 @@ if _PAGE == PAGES[3]:
             st.caption("交集/差集、链状态见上表；评分 PROPOSAL、"
                        "结论 INSUFFICIENT 如实呈现")
     _asset_notice("pilot")
-    st.markdown("**统一订单草稿出口（研究完成后）**")
-    st.caption("草稿只代表研究后的草稿输出，不代表交易批准或"
-               "实际下单；02 页下单票仍须人工核对，并受门禁与"
-               "风控约束。候选与 chain 三级 ID 由候选链路自动"
-               "填充，不接受手工填写代码与 chain ID。")
+    st.markdown("**统一订单草稿出口**")
+    with st.expander("说明", expanded=False):
+        st.caption("草稿只代表研究后的草稿输出，不代表交易批准或"
+                   "实际下单；02 页下单票仍须人工核对，并受门禁与"
+                   "风控约束。候选与 chain 三级 ID 由候选链路自动"
+                   "填充，不接受手工填写代码与 chain ID。")
     if pool_rows:
         _by_chain = {}
         for _r in pool_rows:
@@ -2467,7 +2480,7 @@ if _PAGE == PAGES[3]:
                 _j1_mark(_j1_map, _r.get("candidate_id"), _cid))
 
         sel_chain = st.selectbox(
-            "选择候选（来自 B 区观察池）", list(_by_chain),
+            "选择候选", list(_by_chain),
             format_func=_pick_label, key="c_pick")
         sel = _by_chain.get(sel_chain) or {}
         doss = _call(getattr(mt_q, "Q_RESEARCH", None),
@@ -2480,7 +2493,7 @@ if _PAGE == PAGES[3]:
             and _doss_in.get("available") is not False \
             and ("dossier" in _doss_in or "mf41" in _doss_in)
         blockers = _p04_draft_blockers(sel, research_ok)
-        st.markdown("chain 三级 ID（链路自动填充，只读）："
+        st.markdown("chain 三级 ID："
                     "发现链 **%s**｜备料 **%s**｜研究档案 **%s**"
                     % (sel_chain or MISSING,
                        str(sel.get("candidate_id"))
@@ -2491,8 +2504,7 @@ if _PAGE == PAGES[3]:
             st.warning("⚠️ 草稿生成前校验未通过：%s"
                        % "；".join(blockers))
         else:
-            st.success("🟢 草稿生成前校验通过：候选身份与必要"
-                       "链路关联完整（仍只是草稿，不代表批准）")
+            st.success("🟢 草稿生成前校验通过")
         if st.button("生成订单草稿并跳 02 页下单票"):
             if blockers:
                 st.error("已阻断，未生成草稿：%s"

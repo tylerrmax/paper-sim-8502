@@ -1,0 +1,90 @@
+# 8502 研究筛选配置（P1，2026-12-30，用户 2026-12-30 21:45 定方案 §3/§4）
+#
+# 本文件只含研究优先级配置（筛选/分级/评分），不含任何交易参数。
+# 分级与评分只表示研究优先级，不代表买入建议或收益保证。
+# 权重与阈值为初始待验证配置（方案 §4）：先历史验证与影子运行，
+# 记录不同权重下的筛选结果后再调整；改动本文件即改配置版本。
+# 评分满分 100；缺失关键数据时标记无法评级，不给分。
+version: mf-screen-1.0
+
+# 评分维度权重（满分 100，须合计 100；加载时校验）
+weights:
+  net_buy_strength: 30        # 机构净买入强度
+  persistence: 25             # 机构行为持续性
+  trend_relative_strength: 20 # 股价趋势与相对强度
+  industry: 15                # 行业表现
+  data_quality: 10            # 数据质量
+
+# --- 维度分档：原始值 -> 0-100 分（按 min 降序匹配，首个满足者为准）---
+# 净买入强度：以最长可用窗口净买入（元）计；窗口优先 10d，依次回落 5d/3d/1d
+net_buy_bands:
+  - {min: 200000000, score: 100}
+  - {min: 100000000, score: 85}
+  - {min: 50000000, score: 70}
+  - {min: 20000000, score: 55}
+  - {min: 5000000, score: 40}
+  - {min: 0, score: 25}        # >0（min 含 0，<=0 另行记 0 分，见代码）
+# 持续性：以连续净买交易日计
+persistence_bands:
+  - {min: 5, score: 100}
+  - {min: 4, score: 85}
+  - {min: 3, score: 70}
+  - {min: 2, score: 55}
+  - {min: 1, score: 35}
+  - {min: 0, score: 10}
+# 相对强度：候选 20 日收益 − 基准 20 日收益（百分点），基准见 evidence
+relative_strength_bands:
+  - {min: 20, score: 100}
+  - {min: 10, score: 85}
+  - {min: 5, score: 70}
+  - {min: 0, score: 55}
+  - {min: -5, score: 40}
+  - {min: -10, score: 25}
+  # < -10 -> 10
+# 行业表现：同板块候选中位数 20 日收益 − 全池中位数 20 日收益（百分点）
+industry_bands:
+  - {min: 10, score: 100}
+  - {min: 5, score: 85}
+  - {min: 0, score: 70}
+  - {min: -5, score: 50}
+  - {min: -10, score: 30}
+  # < -10 -> 15
+
+# --- 候选分级阈值（A/B；C 为其余未排除者；D 见 exclusions）---
+grades:
+  a_min_score: 70              # A：总分 >= 70
+  a_min_net_buy_days: 2        # A：且连续净买 >= 2 个交易日
+  b_min_score: 50              # B：总分 >= 50
+
+# --- D 排除条件（任一命中即 D，须记录排除原因）---
+exclusions:
+  no_net_buy_evidence: true    # 近 10 个交易日无一日净买入 > 0
+  quality_blocking: true       # 关键事件质量状态为 CONFLICT 或 MISSING
+  data_anomaly: true           # 净买入数据异常（inst_buy/inst_sell < 0 等）
+
+# --- 风险提示阈值 ---
+risk_flags:
+  high_volatility_daily_std: 0.035   # 20 日窗口日收益标准差 > 3.5%
+  abnormal_gain_20d: 0.30            # 20 日涨幅 > 30%
+  # 机构净卖出：最新一日 inst_net < 0（无阈值，符号即触发）
+  # 数据缺失：任一窗口为 None / bars 不足 / 板块未知（无阈值，有即触发）
+
+# --- 趋势分（维度内子项，0-100）---
+trend:
+  close_above_ma20: 40        # 收盘 > MA20
+  ma20_above_ma60: 30         # MA20 > MA60（MA60 不可用时记一半）
+  ret_20d_bands:               # 20 日收益分档
+    - {min: 0.10, score: 30}
+    - {min: 0.05, score: 20}
+    - {min: 0.0, score: 10}
+    # < 0 -> 0
+
+# --- 数据质量分（维度内扣分，起 100 分，扣完 floor 0）---
+data_quality:
+  start: 100
+  missing_window_each: 10      # 每缺一个窗口（1/3/5/10d）扣 10
+  uncertain_streak: 10         # 连续天数不确定扣 10
+  uncertain_dedup: 10          # 有身份不确定事件扣 10
+  bars_insufficient: 20        # bars < 30 根扣 20
+  quality_not_valid: 15        # 关键事件质量非 VALID 扣 15
+  sector_unknown: 5            # 板块未知扣 5

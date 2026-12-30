@@ -144,6 +144,56 @@ CREATE TABLE IF NOT EXISTS trial_summary_history (
   created_at TEXT NOT NULL,
   UNIQUE(run_date, legacy_run_id)
 );
+-- P2 观察跟踪（8502 升级 04 ④区，最小可用）：一链一行，
+-- 观察标记/判断/复查日期/归档状态同行落字；判断为最新一条
+-- 研究观察笔记（轻量），正式链决策仍走 trial_decisions
+-- 版本链，两者不混写。status：watching 观察中 / archived
+-- 已归档。
+CREATE TABLE IF NOT EXISTS research_watch (
+  id INTEGER PRIMARY KEY,
+  chain_id TEXT NOT NULL UNIQUE,
+  candidate_id INTEGER,
+  symbol TEXT NOT NULL,
+  name TEXT,
+  grade TEXT,
+  total_score REAL,
+  status TEXT NOT NULL DEFAULT 'watching'
+    CHECK (status IN ('watching', 'archived')),
+  judgment TEXT,
+  review_date TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+-- P3 判断版本化：research_watch.judgment 只存最新一条，
+-- 本表保留每次判断的历史版本（追加写，version 逐链递增，
+-- 永不覆盖）。正式链决策仍走 trial_decisions，两者不混写。
+CREATE TABLE IF NOT EXISTS research_watch_judgments (
+  id INTEGER PRIMARY KEY,
+  chain_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  judgment TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT 'user',
+  created_at TEXT NOT NULL,
+  UNIQUE(chain_id, version)
+);
+-- P3 每日变化落库：每日新增/升级/降级/退出名单逐项落库
+-- （asof + change_type + candidate_id 唯一，重复写覆盖），
+-- 历史可回看（哪天新增了谁、谁升级/降级/退出）。
+CREATE TABLE IF NOT EXISTS research_daily_changes (
+  id INTEGER PRIMARY KEY,
+  asof_date TEXT NOT NULL,
+  change_type TEXT NOT NULL CHECK (change_type IN
+    ('new', 'upgraded', 'downgraded', 'exited')),
+  candidate_id INTEGER,
+  symbol TEXT,
+  name TEXT,
+  grade TEXT,
+  prev_grade TEXT,
+  total_score REAL,
+  config_version TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(asof_date, change_type, candidate_id)
+);
 """
 
 
@@ -486,3 +536,214 @@ def summary_history(conn) -> list:
         d["payload"] = _parse_or_empty(d.pop("payload_json"))
         out.append(d)
     return out
+
+
+# ------------------------------------------------------------------
+# P2 观察跟踪（research_watch）：一链一行，upsert；判断为
+# 最新一条研究观察笔记，归档与复查日期为字段。
+# ------------------------------------------------------------------
+
+def record_judgment(conn, chain_id, judgment, actor="user") -> dict:
+    """判断版本化追加写：每次判断记一条（version 逐链递增，
+    带时间，永不覆盖）。research_watch.judgment 仍存最新一
+    条（展示用），本表为版本历史。judgment 为空时不记。"""
+    if not chain_id or not judgment:
+        raise ValueError("record_judgment requires chain_id and judgment")
+    prev = conn.execute(
+        "SELECT MAX(version) AS v FROM research_watch_judgments"
+        " WHERE chain_id = ?", (chain_id,)).fetchone()
+    version = (int(prev["v"]) + 1) if prev and prev["v"] else 1
+    cur = conn.execute(
+        "INSERT INTO research_watch_judgments (chain_id, version,"
+        " judgment, actor, created_at) VALUES (?, ?, ?, ?, ?)",
+        (chain_id, version, judgment, actor, now_iso()))
+    conn.commit()
+    return {"id": int(cur.lastrowid), "chain_id": chain_id,
+            "version": version, "judgment": judgment,
+            "actor": actor}
+
+
+def judgment_history(conn, chain_id) -> list:
+    """某链的判断历史版本（version 升序）。"""
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM research_watch_judgments WHERE chain_id = ?"
+        " ORDER BY version ASC", (chain_id,))]
+
+
+def add_watch(conn, chain_id, candidate_id=None, symbol=None,
+              name=None, grade=None, total_score=None,
+              judgment=None, review_date=None, actor="user") -> dict:
+    """加入观察（不存在则插，存在则更新分级/分数/判断/
+    复查日期并保持 watching 状态；归档过的重新加入观察时
+    回到 watching）。返回行 dict。P3：judgment 传入时同时
+    追加一条判断历史版本（research_watch_judgments）。"""
+    if not chain_id or not symbol:
+        raise ValueError("add_watch requires chain_id and symbol")
+    now = now_iso()
+    conn.execute(
+        "INSERT INTO research_watch (chain_id, candidate_id,"
+        " symbol, name, grade, total_score, status, judgment,"
+        " review_date, created_at, updated_at) VALUES"
+        " (?, ?, ?, ?, ?, ?, 'watching', ?, ?, ?, ?)"
+        " ON CONFLICT(chain_id) DO UPDATE SET"
+        " candidate_id=excluded.candidate_id,"
+        " symbol=excluded.symbol, name=excluded.name,"
+        " grade=excluded.grade, total_score=excluded.total_score,"
+        " status='watching',"
+        " judgment=COALESCE(excluded.judgment, judgment),"
+        " review_date=COALESCE(excluded.review_date, review_date),"
+        " updated_at=excluded.updated_at",
+        (chain_id, candidate_id, symbol, name, grade, total_score,
+         judgment, review_date, now, now))
+    conn.commit()
+    if judgment:
+        record_judgment(conn, chain_id, judgment, actor=actor)
+    return get_watch(conn, chain_id)
+
+
+def update_watch(conn, chain_id, judgment=None, review_date=None,
+                 status=None, actor="user") -> dict | None:
+    """更新观察项：判断 / 复查日期 / 状态（watching/archived）。
+    只更新传入的非 None 字段；无此链返回 None。P3：judgment
+    传入时同时追加一条判断历史版本。"""
+    sets = []
+    vals = []
+    if judgment is not None:
+        sets.append("judgment=?")
+        vals.append(judgment)
+    if review_date is not None:
+        sets.append("review_date=?")
+        vals.append(review_date)
+    if status is not None:
+        if status not in ("watching", "archived"):
+            raise ValueError("invalid watch status: %r" % (status,))
+        sets.append("status=?")
+        vals.append(status)
+    if not sets:
+        return get_watch(conn, chain_id)
+    sets.append("updated_at=?")
+    vals.append(now_iso())
+    vals.append(chain_id)
+    cur = conn.execute(
+        "UPDATE research_watch SET %s WHERE chain_id = ?"
+        % ", ".join(sets), vals)
+    conn.commit()
+    if cur.rowcount == 0:
+        return None
+    if judgment is not None:
+        record_judgment(conn, chain_id, judgment, actor=actor)
+    return get_watch(conn, chain_id)
+
+
+def archive_watch(conn, chain_id) -> dict | None:
+    """归档观察项（status -> archived）。无此链返回 None。"""
+    return update_watch(conn, chain_id, status="archived")
+
+
+def get_watch(conn, chain_id) -> dict | None:
+    r = conn.execute(
+        "SELECT * FROM research_watch WHERE chain_id = ?",
+        (chain_id,)).fetchone()
+    return dict(r) if r is not None else None
+
+
+def list_watch(conn, status=None) -> list:
+    """观察清单：默认全部（watching 在前、archived 在后，
+    各按 updated_at 倒序）；status 指定时只取该状态。"""
+    if status is None:
+        rows = conn.execute(
+            "SELECT * FROM research_watch ORDER BY"
+            " CASE status WHEN 'watching' THEN 0 ELSE 1 END,"
+            " updated_at DESC")
+    else:
+        rows = conn.execute(
+            "SELECT * FROM research_watch WHERE status=?"
+            " ORDER BY updated_at DESC", (status,))
+    return [dict(r) for r in rows]
+
+
+# ------------------------------------------------------------------
+# P3 每日变化落库（research_daily_changes）：新增/升级/降级/
+# 退出逐项落库，历史可回看。asof + change_type +
+# candidate_id 唯一，重复写覆盖（幂等）。
+# ------------------------------------------------------------------
+
+CHANGE_TYPES = ("new", "upgraded", "downgraded", "exited")
+
+
+def save_daily_changes(conn, asof_date, changes: dict,
+                       config_version=None) -> dict:
+    """保存某日四名单（changes 为 daily_changes() 输出）。
+    返回 {change_type: 保存行数}。重复保存同一 asof 时覆盖
+    （先删该 asof 的四类旧行再插，保证重算后不残留旧名单）。"""
+    asof_s = str(asof_date)[:10]
+    conn.execute(
+        "DELETE FROM research_daily_changes WHERE asof_date = ?",
+        (asof_s,))
+    counts = {}
+    now = now_iso()
+    for ctype in CHANGE_TYPES:
+        items = (changes or {}).get(ctype) or []
+        counts[ctype] = 0
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            conn.execute(
+                "INSERT OR REPLACE INTO research_daily_changes"
+                " (asof_date, change_type, candidate_id, symbol,"
+                " name, grade, prev_grade, total_score,"
+                " config_version, created_at) VALUES"
+                " (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (asof_s, ctype, it.get("candidate_id"),
+                 it.get("symbol"), it.get("name"), it.get("grade"),
+                 it.get("prev_grade"), it.get("total_score"),
+                 config_version, now))
+            counts[ctype] += 1
+    conn.commit()
+    return counts
+
+
+def get_daily_changes(conn, asof_date) -> dict:
+    """读回某日四名单（与 daily_changes() 同形）。"""
+    asof_s = str(asof_date)[:10]
+    out = {t: [] for t in CHANGE_TYPES}
+    for r in conn.execute(
+            "SELECT * FROM research_daily_changes"
+            " WHERE asof_date = ? ORDER BY change_type,"
+            " total_score DESC",
+            (asof_s,)):
+        d = dict(r)
+        out[d["change_type"]].append({
+            "candidate_id": d["candidate_id"],
+            "symbol": d["symbol"],
+            "name": d["name"],
+            "grade": d["grade"],
+            "prev_grade": d["prev_grade"],
+            "total_score": d["total_score"],
+        })
+    return out
+
+
+def daily_changes_history(conn, start_date=None, end_date=None) -> list:
+    """每日变化历史（按 asof 汇总计数）：[{asof_date, new,
+    upgraded, downgraded, exited}]。start/end 缺省取全部。"""
+    where = []
+    vals = []
+    if start_date:
+        where.append("asof_date >= ?")
+        vals.append(str(start_date)[:10])
+    if end_date:
+        where.append("asof_date <= ?")
+        vals.append(str(end_date)[:10])
+    sql = ("SELECT asof_date, change_type, COUNT(*) AS n"
+           " FROM research_daily_changes")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " GROUP BY asof_date, change_type ORDER BY asof_date"
+    out = {}
+    for r in conn.execute(sql, vals):
+        d = out.setdefault(r["asof_date"], {
+            "asof_date": r["asof_date"], "new": 0, "upgraded": 0,
+            "downgraded": 0, "exited": 0})
+        d[r["change_type"]] = int(r["n"])
+    return [out[k] for k in sorted(out)]

@@ -162,8 +162,14 @@ def _evidence_dict(event):
 
     取不到返回 {}。event 本身若直接带 inst_* 字段（手工构造的
     context 事件），由调用方另行合并。
+    另接受 "evidence" 键（dict）：run_lhb_daily 的 dedup_input
+    以 DiscoveryEvent.evidence 直传（P0 2026-12-30 补正——此前
+    只认 evidence_json，该路输入的 trade_id 全读不到，去重统计
+    恒为空证据；现两形都认）。
     """
     ej = event.get("evidence_json")
+    if ej is None:
+        ej = event.get("evidence")
     if isinstance(ej, str):
         try:
             ej = json.loads(ej)

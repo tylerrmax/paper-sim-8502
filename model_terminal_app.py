@@ -74,6 +74,16 @@ try:
 except Exception:  # noqa: BLE001
     term_pull = None
 
+try:
+    from market_first.terminal import research_screen as term_rs
+except Exception:  # noqa: BLE001
+    term_rs = None
+
+try:
+    from market_first.terminal import store as term_store
+except Exception:  # noqa: BLE001
+    term_store = None
+
 _ASSETS = {}
 
 FILL_MODEL_VERSION = FALLBACK_FILL_MODEL
@@ -1054,6 +1064,142 @@ def _j1_show_review_items(detail):
         st.write("逐项记录：—缺失—")
 
 
+# ------------------------------------------------------------------
+# P2 研究筛选快照（8502 升级 2026-12-30）：01/04 共用。
+# 会话级缓存（按 asof 键）：筛选全池约数秒，同一会话同一
+# asof 不重复算；asof 变了（新一天数据）自动重算。只消费
+# P1 screening 模块输出，不硬编码窗口逻辑（窗口口径用户
+# 2026-12-30 22:18 已裁定按 P1 口径，改口径时页面不用重改）。
+# ------------------------------------------------------------------
+
+def _p2_asof():
+    """当前筛选 asof：池子最新事件日（与 01/04 的数据截至
+    同源）；取不到返回 None（调用方显缺失）。"""
+    try:
+        lad = _j1_ladder()
+        dd = lad.get("data_dates") or {}
+        asof = dd.get("events")
+        if asof:
+            return str(asof)[:10]
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _p2_snapshot(asof=None):
+    """P1 筛选快照（会话缓存）。asof 缺省取最新事件日。"""
+    if term_rs is None:
+        return {"available": False, "reason": "筛选服务未就绪"}
+    if asof is None:
+        asof = _p2_asof()
+    key = "p2_screening_%s" % (asof or "none")
+    try:
+        cached = st.session_state.get(key)
+    except Exception:  # noqa: BLE001
+        cached = None
+    if isinstance(cached, dict) and cached.get("available"):
+        return cached
+    snap = _call(term_rs.screening_snapshot, _CONN, asof)
+    if isinstance(snap, dict) and snap.get("available"):
+        try:
+            st.session_state[key] = snap
+        except Exception:  # noqa: BLE001
+            pass
+    return snap if isinstance(snap, dict) else {
+        "available": False, "reason": "筛选服务无返回"}
+
+
+def _p2_changes(asof=None):
+    """今日 vs 昨日分级对比（会话缓存）：新增/升级/降级/退出。
+    新增以 first_seen_at == asof 为准；升降级为分级 rank 变化；
+    退出为昨日已评级、今日无法评级。昨日快照缺失时返回空
+    名单（不伪造变化）。"""
+    if term_rs is None:
+        return {"new": [], "upgraded": [], "downgraded": [],
+                "exited": []}
+    snap = _p2_snapshot(asof)
+    if not isinstance(snap, dict) or not snap.get("available"):
+        return {"new": [], "upgraded": [], "downgraded": [],
+                "exited": []}
+    asof = snap.get("asof")
+    key = "p2_changes_%s" % asof
+    try:
+        cached = st.session_state.get(key)
+    except Exception:  # noqa: BLE001
+        cached = None
+    if isinstance(cached, dict):
+        return cached
+    prev = _call(term_rs.previous_trading_day, asof, _CONN)
+    changes = {"new": [], "upgraded": [], "downgraded": [],
+               "exited": []}
+    if prev:
+        snap_prev = _p2_snapshot(prev)
+        if isinstance(snap_prev, dict) and snap_prev.get("available"):
+            new_ids = [r.get("candidate_id")
+                       for r in snap.get("results") or []
+                       if str(r.get("first_seen_at") or "")[:10]
+                       == asof]
+            changes = _call(term_rs.daily_changes, snap, snap_prev,
+                            new_ids)
+            if not isinstance(changes, dict):
+                changes = {"new": [], "upgraded": [], "downgraded": [],
+                           "exited": []}
+    # P3：每日变化落库（best-effort，失败不影响页面；幂等，
+    # 同 asof 重算覆盖）。每会话每 asof 只写一次。
+    try:
+        _saved_flag = "p2_changes_saved_%s" % asof
+        _saved = False
+        try:
+            _saved = bool(st.session_state.get(_saved_flag))
+        except Exception:  # noqa: BLE001
+            _saved = False
+        if not _saved and term_store is not None:
+            _wconn = _p2_watch_conn()
+            if _wconn is not None:
+                term_store.save_daily_changes(
+                    _wconn, asof, changes,
+                    config_version=snap.get("config_version"))
+            try:
+                st.session_state[_saved_flag] = True
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        st.session_state[key] = changes
+    except Exception:  # noqa: BLE001
+        pass
+    return changes
+
+
+def _p2_row(r):
+    """P2 研究表行（代码/名称/分级/分数/理由/风险），缺失显缺失。"""
+    if not isinstance(r, dict):
+        return {}
+    score = r.get("total_score")
+    return {
+        "代码": str(r.get("symbol")) if r.get("symbol") else MISSING,
+        "名称": str(r.get("name")) if r.get("name") else MISSING,
+        "分级": r.get("grade") or (
+            "无法评级" if r.get("rating_status") == "unrateable"
+            else MISSING),
+        "评分": ("%.1f" % score) if score is not None else MISSING,
+        "筛选理由": r.get("reason") or MISSING,
+        "主要风险": r.get("risk") or MISSING,
+    }
+
+
+def _p2_watch_conn():
+    """观察跟踪写连接（与 04 研究链写操作同库同路径）。"""
+    if term_store is None:
+        return None
+    try:
+        from market_first.terminal import paths as _tp
+        return term_store.connect(_tp.trial_db_path())
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # === PAGE_01_WORKBENCH ===
 if _PAGE == PAGES[0]:
     st.header("01 工作台")
@@ -1073,6 +1219,118 @@ if _PAGE == PAGES[0]:
                        _dd1.get("events") or MISSING,
                        _dd1.get("briefs_asof") or MISSING,
                        _dd1.get("bars") or MISSING))
+        # ---- P2 今日研究重点（每日落点）：数据异常、今日新增、
+        # 优先研究（A 前 10）、持续观察（B）、昨日变化、待完成
+        # 研究事项。只消费 P1 筛选输出；首屏只留可操作内容。
+        st.subheader("今日研究重点")
+        _snap = _p2_snapshot()
+        if isinstance(_snap, dict) and _snap.get("available"):
+            _asof = _snap.get("asof")
+            _cnt = _snap.get("counts") or {}
+            _chg = _p2_changes(_asof)
+            _a_list = (_snap.get("by_grade") or {}).get("A") or []
+            _b_list = (_snap.get("by_grade") or {}).get("B") or []
+            _rc1, _rc2, _rc3, _rc4 = st.columns(4)
+            _rc1.metric("数据截至", _asof or MISSING)
+            _rc2.metric("今日新增候选", len(_chg.get("new") or []))
+            _rc3.metric("优先研究（A）", _cnt.get("A", 0))
+            _rc4.metric("持续观察（B）", _cnt.get("B", 0))
+            _fresh = _call(getattr(term_q, "freshness", None)) \
+                if term_q is not None else {}
+            if isinstance(_fresh, dict) and _fresh.get("available") \
+                    and _fresh.get("stale"):
+                st.warning("⚠️ 数据已过期：最新事件日 %s 早于"
+                           "期望交易日 %s（以下为过期数据）"
+                           % (_fresh.get("latest_event_date")
+                              or MISSING,
+                              _fresh.get(
+                                  "expected_latest_trading_day")
+                              or MISSING))
+            st.markdown("**优先研究名单（A · 前 10）**")
+            if _a_list:
+                st.dataframe(pd.DataFrame(
+                    [_p2_row(r) for r in _a_list[:10]]),
+                    width="stretch")
+                _a_keys = ["MF-%s" % r.get("candidate_id")
+                           for r in _a_list[:10]
+                           if r.get("candidate_id") is not None]
+                if _a_keys:
+                    _a_pick = st.selectbox(
+                        "优先候选（跳 04 个股研究档案）",
+                        _a_keys, key="w_p2_a_pick")
+                    if st.button("打开个股研究档案",
+                                 key="w_p2_a_go"):
+                        st.session_state["mt_focus_candidate"] = \
+                            str(_a_pick)
+                        st.session_state["mt_goto"] = PAGES[3]
+                        st.rerun()
+            else:
+                st.write("暂无 A 级候选（优先研究名单为空是"
+                         "合法结果）。")
+            st.markdown("**持续观察名单（B）**")
+            if _b_list:
+                st.dataframe(pd.DataFrame(
+                    [_p2_row(r) for r in _b_list[:10]]),
+                    width="stretch")
+            else:
+                st.write("暂无 B 级候选。")
+            st.markdown("**昨日候选变化**")
+            _ch1, _ch2, _ch3, _ch4 = st.columns(4)
+            _ch1.metric("新增", len(_chg.get("new") or []))
+            _ch2.metric("升级", len(_chg.get("upgraded") or []))
+            _ch3.metric("降级", len(_chg.get("downgraded") or []))
+            _ch4.metric("退出", len(_chg.get("exited") or []))
+            _chg_rows = []
+            for _k, _label in (("new", "新增"),
+                               ("upgraded", "升级"),
+                               ("downgraded", "降级"),
+                               ("exited", "退出")):
+                for _c in _chg.get(_k) or []:
+                    _chg_rows.append({
+                        "代码": _c.get("symbol") or MISSING,
+                        "名称": _c.get("name") or MISSING,
+                        "变化": _label,
+                        "分级": "%s → %s" % (
+                            _c.get("prev_grade") or "—",
+                            _c.get("grade") or "无法评级"),
+                    })
+            if _chg_rows:
+                st.dataframe(pd.DataFrame(_chg_rows),
+                             width="stretch")
+            else:
+                st.write("昨日无分级变化。")
+            st.markdown("**待完成研究事项**")
+            _wconn = _p2_watch_conn()
+            _watched = set()
+            _decided = set()
+            if _wconn is not None:
+                try:
+                    _watched = {w.get("chain_id") for w in
+                                term_store.list_watch(
+                                    _wconn, status="watching")}
+                    _decided = set(
+                        term_store.latest_decisions(
+                            _wconn).keys())
+                except Exception:  # noqa: BLE001
+                    pass
+            _pend = [r for r in (_a_list + _b_list)
+                     if ("MF-%s" % r.get("candidate_id"))
+                     not in _watched
+                     and ("MF-%s" % r.get("candidate_id"))
+                     not in _decided]
+            if _pend:
+                st.dataframe(pd.DataFrame(
+                    [_p2_row(r) for r in _pend[:10]]),
+                    width="stretch")
+                st.caption("未加入观察且未记研究决策的 A/B 候选"
+                           "（去 04 ④区加入观察或记判断）。")
+            else:
+                st.write("无待完成研究事项（A/B 候选均已观察"
+                         "或已决策）。")
+        else:
+            st.warning("研究筛选暂不可用：%s"
+                       % (_snap.get("reason") if isinstance(
+                           _snap, dict) else MISSING))
         _comp1 = _lad1.get("completion") or {}
         _cnt1 = _lad1.get("counts") or {}
         _mem1 = _lad1.get("members") or []
@@ -1312,6 +1570,10 @@ if _PAGE == PAGES[0]:
 # === PAGE_02_MODEL_TRADING ===
 if _PAGE == PAGES[1]:
     st.header("02 模型交易")
+    st.caption("本轮（8502 升级 P2）交易操作暂时折叠：下单 / 改单 /"
+               " 撤单 / 卖出草稿均收进各 tab 内的折叠区，历史记录"
+               "（订单簿、成交、持仓、意图收件箱）照常可见；"
+               "交易逻辑未动。")
     with st.expander("模型假设明示条", expanded=False):
         st.info("模型假设明示条："
             "①本页为模型交易——纸面订单模拟，非真实成交；"
@@ -1342,117 +1604,118 @@ if _PAGE == PAGES[1]:
         ["① 下单票", "② 订单簿", "③ 成交", "④ 持仓", "⑤ 意图收件箱"])
 
     with tab_ticket:
-        _asset_notice("model_db")
-        acct = st.selectbox("账户（不提供 sim_crypto）",
-                            list(ACCOUNTS),
-                            index=list(ACCOUNTS).index(
-                                draft.get("account", "sim_a"))
-                            if draft.get("account") in ACCOUNTS else 0)
-        market = "HK" if acct == "sim_hk" else "A"
-        market_label = MARKET_LABELS[market]
-        blocked, mstate = _market_blocked(_STATUS, market)
-        side = st.radio("方向", ["买入 BUY", "卖出 SELL"],
-                        horizontal=True, key="mt_side")
-        is_buy = side.startswith("买入")
-        if is_buy and not _GATE.get("env_allows_buy"):
-            st.error("🔴 门禁：当前环境态禁止新开仓"
-                     "（BUY 将被拦截或禁用提交）")
-        symbol = st.text_input("标的代码",
-                               value=str(draft.get("symbol", "")))
-        otype = st.selectbox("订单类型", ["市价", "限价", "条件单"])
-        price = st.number_input("价格（限价/条件单必填）",
-                                min_value=0.0,
-                                value=float(draft.get("price", 0.0)
-                                            or 0.0),
-                                format="%.4f")
-        qty = st.number_input("数量（股，须为整手倍数）",
-                              min_value=0, step=100,
-                              value=int(draft.get("qty", 0) or 0))
-        valid = st.selectbox("有效期", ["DAY", "GTD"])
-        summ = _call(getattr(mt_q, "Q_ACCT_SUMMARY", None),
-                     _CONN, acct) if mt_q is not None else {}
-        avail = _val(summ, "available_cash", "cash") \
-            if isinstance(summ, dict) else None
-        suggest = _val(summ, "suggested_qty", "suggest_qty") \
-            if isinstance(summ, dict) else None
-        st.markdown("可用资金：**%s**｜定仓建议量：**%s**"
-                    % (avail if avail is not None else MISSING,
-                       suggest if suggest is not None else MISSING))
-        est_fee = _val(summ, "est_fee") \
-            if isinstance(summ, dict) else None
-        est_note = ""
-        if est_fee is None and mt_params is not None \
-                and price and qty:
-            # 按当前输入试算（冻结费率 params.fee_for，只读呈现、
-            # 不落库、不影响下单校验）：有价（限价/条件单）才可
-            # 试算；市价单无价保持缺失。定仓建议量无仓位规则
-            # 口径输入，不产出、保持缺失（见交付文档分级）。
-            try:
-                est_fee = mt_params.fee_for(
-                    market, "BUY" if is_buy else "SELL",
-                    float(price) * int(qty))
-                est_note = "（按当前输入价格×数量与冻结费率试算）"
-            except Exception:  # noqa: BLE001
-                est_fee = None
-        st.markdown("预估费用：**%s**%s"
-                    % (est_fee if est_fee is not None else MISSING,
-                       est_note))
-        if qty and qty % 100 != 0:
-            st.warning("⚠️ 数量校验：非整手倍数（100 股/手），"
-                       "提交将被拦截")
-        if otype in ("限价", "条件单") and not price:
-            st.warning("⚠️ 价格校验：限价/条件单必须填写价格")
-        st.markdown("chain 三级 ID：发现 **%s**｜"
-                    "备料 **%s**｜研究 **%s**"
-                    % (draft.get("chain_discovery") or MISSING,
-                       draft.get("chain_brief") or MISSING,
-                       draft.get("chain_research") or MISSING))
-        if blocked:
-            st.error("🔴 行情异常，暂不可下单：%s 行情%s"
-                     % (market_label, mstate))
-        preview = st.checkbox("预览确认（核对账户/标的/方向/"
-                              "价格/数量后勾选）")
-        submit_disabled = blocked or not preview
-        if st.button("提交订单", disabled=submit_disabled):
-            svc_cls = getattr(mt_orders, "OrderService", None)
-            if svc_cls is None or _CONN is None:
-                st.error("已拦截：下单服务未就绪")
-            else:
-                type_map = {"市价": "MARKET", "限价": "LIMIT",
-                            "条件单": "COND"}
+        with st.expander("下单操作（暂时折叠）", expanded=False):
+            _asset_notice("model_db")
+            acct = st.selectbox("账户（不提供 sim_crypto）",
+                                list(ACCOUNTS),
+                                index=list(ACCOUNTS).index(
+                                    draft.get("account", "sim_a"))
+                                if draft.get("account") in ACCOUNTS else 0)
+            market = "HK" if acct == "sim_hk" else "A"
+            market_label = MARKET_LABELS[market]
+            blocked, mstate = _market_blocked(_STATUS, market)
+            side = st.radio("方向", ["买入 BUY", "卖出 SELL"],
+                            horizontal=True, key="mt_side")
+            is_buy = side.startswith("买入")
+            if is_buy and not _GATE.get("env_allows_buy"):
+                st.error("🔴 门禁：当前环境态禁止新开仓"
+                         "（BUY 将被拦截或禁用提交）")
+            symbol = st.text_input("标的代码",
+                                   value=str(draft.get("symbol", "")))
+            otype = st.selectbox("订单类型", ["市价", "限价", "条件单"])
+            price = st.number_input("价格（限价/条件单必填）",
+                                    min_value=0.0,
+                                    value=float(draft.get("price", 0.0)
+                                                or 0.0),
+                                    format="%.4f")
+            qty = st.number_input("数量（股，须为整手倍数）",
+                                  min_value=0, step=100,
+                                  value=int(draft.get("qty", 0) or 0))
+            valid = st.selectbox("有效期", ["DAY", "GTD"])
+            summ = _call(getattr(mt_q, "Q_ACCT_SUMMARY", None),
+                         _CONN, acct) if mt_q is not None else {}
+            avail = _val(summ, "available_cash", "cash") \
+                if isinstance(summ, dict) else None
+            suggest = _val(summ, "suggested_qty", "suggest_qty") \
+                if isinstance(summ, dict) else None
+            st.markdown("可用资金：**%s**｜定仓建议量：**%s**"
+                        % (avail if avail is not None else MISSING,
+                           suggest if suggest is not None else MISSING))
+            est_fee = _val(summ, "est_fee") \
+                if isinstance(summ, dict) else None
+            est_note = ""
+            if est_fee is None and mt_params is not None \
+                    and price and qty:
+                # 按当前输入试算（冻结费率 params.fee_for，只读呈现、
+                # 不落库、不影响下单校验）：有价（限价/条件单）才可
+                # 试算；市价单无价保持缺失。定仓建议量无仓位规则
+                # 口径输入，不产出、保持缺失（见交付文档分级）。
                 try:
-                    svc = svc_cls(_CONN, _GATECTX)
-                    res = svc.create_order(
-                        account=acct, symbol=symbol,
-                        side="BUY" if is_buy else "SELL",
-                        order_type=type_map.get(otype, "LIMIT"),
-                        qty=int(qty),
-                        limit_price=(price or None)
-                        if otype in ("限价", "条件单") else None,
-                        trigger_price=(price or None)
-                        if otype == "条件单" else None,
-                        validity=valid, market=market,
-                        chain_id=draft.get("chain_id")
-                        or draft.get("chain_discovery"),
-                        candidate_id=draft.get("candidate_id")
-                        or draft.get("chain_brief"),
-                        research_id=draft.get("research_id")
-                        or draft.get("chain_research"),
-                        decision_id=draft.get("decision_id"))
-                except Exception as exc:  # noqa: BLE001
-                    res = {"ok": False,
-                           "reason": "提交异常：%s" % exc}
-                if isinstance(res, dict) and res.get("ok"):
-                    st.success("🟢 已接受｜订单号：%s｜状态：%s"
-                               % (res.get("order_id") or MISSING,
-                                  res.get("status") or MISSING))
+                    est_fee = mt_params.fee_for(
+                        market, "BUY" if is_buy else "SELL",
+                        float(price) * int(qty))
+                    est_note = "（按当前输入价格×数量与冻结费率试算）"
+                except Exception:  # noqa: BLE001
+                    est_fee = None
+            st.markdown("预估费用：**%s**%s"
+                        % (est_fee if est_fee is not None else MISSING,
+                           est_note))
+            if qty and qty % 100 != 0:
+                st.warning("⚠️ 数量校验：非整手倍数（100 股/手），"
+                           "提交将被拦截")
+            if otype in ("限价", "条件单") and not price:
+                st.warning("⚠️ 价格校验：限价/条件单必须填写价格")
+            st.markdown("chain 三级 ID：发现 **%s**｜"
+                        "备料 **%s**｜研究 **%s**"
+                        % (draft.get("chain_discovery") or MISSING,
+                           draft.get("chain_brief") or MISSING,
+                           draft.get("chain_research") or MISSING))
+            if blocked:
+                st.error("🔴 行情异常，暂不可下单：%s 行情%s"
+                         % (market_label, mstate))
+            preview = st.checkbox("预览确认（核对账户/标的/方向/"
+                                  "价格/数量后勾选）")
+            submit_disabled = blocked or not preview
+            if st.button("提交订单", disabled=submit_disabled):
+                svc_cls = getattr(mt_orders, "OrderService", None)
+                if svc_cls is None or _CONN is None:
+                    st.error("已拦截：下单服务未就绪")
                 else:
-                    reason = res.get("reason") if isinstance(
-                        res, dict) else str(res)
-                    st.error("🔴 已拦截｜原因：%s｜订单号：%s"
-                             % (reason or MISSING,
-                                (res.get("order_id") if isinstance(
-                                    res, dict) else None) or MISSING))
+                    type_map = {"市价": "MARKET", "限价": "LIMIT",
+                                "条件单": "COND"}
+                    try:
+                        svc = svc_cls(_CONN, _GATECTX)
+                        res = svc.create_order(
+                            account=acct, symbol=symbol,
+                            side="BUY" if is_buy else "SELL",
+                            order_type=type_map.get(otype, "LIMIT"),
+                            qty=int(qty),
+                            limit_price=(price or None)
+                            if otype in ("限价", "条件单") else None,
+                            trigger_price=(price or None)
+                            if otype == "条件单" else None,
+                            validity=valid, market=market,
+                            chain_id=draft.get("chain_id")
+                            or draft.get("chain_discovery"),
+                            candidate_id=draft.get("candidate_id")
+                            or draft.get("chain_brief"),
+                            research_id=draft.get("research_id")
+                            or draft.get("chain_research"),
+                            decision_id=draft.get("decision_id"))
+                    except Exception as exc:  # noqa: BLE001
+                        res = {"ok": False,
+                               "reason": "提交异常：%s" % exc}
+                    if isinstance(res, dict) and res.get("ok"):
+                        st.success("🟢 已接受｜订单号：%s｜状态：%s"
+                                   % (res.get("order_id") or MISSING,
+                                      res.get("status") or MISSING))
+                    else:
+                        reason = res.get("reason") if isinstance(
+                            res, dict) else str(res)
+                        st.error("🔴 已拦截｜原因：%s｜订单号：%s"
+                                 % (reason or MISSING,
+                                    (res.get("order_id") if isinstance(
+                                        res, dict) else None) or MISSING))
 
     with tab_book:
         st.markdown("订单七态图例（色+文字双标）："
@@ -1531,46 +1794,47 @@ if _PAGE == PAGES[1]:
                     _show_rows(_rows(det, "events"))
                     st.write("该订单成交")
                     _show_rows(_rows(det, "fills"))
-            oid = st.text_input("订单号（改单/撤单）", key="mt_oid")
-            new_price = st.number_input("改单新价格", min_value=0.0,
-                                        format="%.4f", key="mt_np")
-            c1, c2 = st.columns(2)
-            if c1.button("改单") and oid:
-                svc_cls = getattr(mt_orders, "OrderService", None)
-                if svc_cls is None or _CONN is None:
-                    st.error("改单服务未就绪")
-                else:
-                    try:
-                        r = svc_cls(_CONN, _GATECTX).amend_order(
-                            oid, new_limit_price=new_price or None)
-                        st.write("改单结果：%s" % (r,))
-                    except Exception as exc:  # noqa: BLE001
-                        st.error("改单失败：%s" % exc)
-            if c2.button("撤单") and oid:
-                svc_cls = getattr(mt_orders, "OrderService", None)
-                if svc_cls is None or _CONN is None:
-                    st.error("撤单服务未就绪")
-                else:
-                    try:
-                        r = svc_cls(_CONN, _GATECTX).cancel_order(oid)
-                        st.write("撤单结果：%s" % (r,))
-                    except Exception as exc:  # noqa: BLE001
-                        st.error("撤单失败：%s" % exc)
-            confirm_all = st.checkbox("逐单确认：全撤未终态订单"
-                                      "（勾选视为逐单确认）")
-            if st.button("全撤未终态", disabled=not confirm_all):
-                svc_cls = getattr(mt_orders, "OrderService", None)
-                done = []
-                if svc_cls is not None and _CONN is not None:
-                    svc = svc_cls(_CONN, _GATECTX)
-                    for o in orows:
-                        if isinstance(o, dict) and o.get("order_id"):
-                            try:
-                                svc.cancel_order(o["order_id"])
-                                done.append(o["order_id"])
-                            except Exception:  # noqa: BLE001
-                                pass
-                st.write("已逐单撤单：%s" % (done or "无"))
+            with st.expander("改单 / 撤单 / 全撤（暂时折叠）", expanded=False):
+                oid = st.text_input("订单号（改单/撤单）", key="mt_oid")
+                new_price = st.number_input("改单新价格", min_value=0.0,
+                                            format="%.4f", key="mt_np")
+                c1, c2 = st.columns(2)
+                if c1.button("改单") and oid:
+                    svc_cls = getattr(mt_orders, "OrderService", None)
+                    if svc_cls is None or _CONN is None:
+                        st.error("改单服务未就绪")
+                    else:
+                        try:
+                            r = svc_cls(_CONN, _GATECTX).amend_order(
+                                oid, new_limit_price=new_price or None)
+                            st.write("改单结果：%s" % (r,))
+                        except Exception as exc:  # noqa: BLE001
+                            st.error("改单失败：%s" % exc)
+                if c2.button("撤单") and oid:
+                    svc_cls = getattr(mt_orders, "OrderService", None)
+                    if svc_cls is None or _CONN is None:
+                        st.error("撤单服务未就绪")
+                    else:
+                        try:
+                            r = svc_cls(_CONN, _GATECTX).cancel_order(oid)
+                            st.write("撤单结果：%s" % (r,))
+                        except Exception as exc:  # noqa: BLE001
+                            st.error("撤单失败：%s" % exc)
+                confirm_all = st.checkbox("逐单确认：全撤未终态订单"
+                                          "（勾选视为逐单确认）")
+                if st.button("全撤未终态", disabled=not confirm_all):
+                    svc_cls = getattr(mt_orders, "OrderService", None)
+                    done = []
+                    if svc_cls is not None and _CONN is not None:
+                        svc = svc_cls(_CONN, _GATECTX)
+                        for o in orows:
+                            if isinstance(o, dict) and o.get("order_id"):
+                                try:
+                                    svc.cancel_order(o["order_id"])
+                                    done.append(o["order_id"])
+                                except Exception:  # noqa: BLE001
+                                    pass
+                    st.write("已逐单撤单：%s" % (done or "无"))
 
     with tab_fills:
         fills = _call(getattr(mt_q, "Q_FILLS", None), _CONN, {}) \
@@ -1622,16 +1886,17 @@ if _PAGE == PAGES[1]:
                 st.caption("勾稽：冻结 + 可卖 + 当日买入不可卖"
                            " = 持仓数量")
                 st.caption(_frozen_quote_note(_STATUS))
-                sell_sym = st.text_input(
-                    "卖出标的（生成草稿回下单票）",
-                    key="sell_%s" % acct)
-                if st.button("生成卖出草稿", key="draft_%s" % acct) \
-                        and sell_sym:
-                    st.session_state["mt_draft"] = {
-                        "account": acct, "symbol": sell_sym,
-                        "side": "SELL", "side_pending": "SELL"}
-                    st.success("草稿已生成，请切到「① 下单票」"
-                               "核对后提交")
+                with st.expander("卖出草稿（暂时折叠）", expanded=False):
+                    sell_sym = st.text_input(
+                        "卖出标的（生成草稿回下单票）",
+                        key="sell_%s" % acct)
+                    if st.button("生成卖出草稿", key="draft_%s" % acct) \
+                            and sell_sym:
+                        st.session_state["mt_draft"] = {
+                            "account": acct, "symbol": sell_sym,
+                            "side": "SELL", "side_pending": "SELL"}
+                        st.success("草稿已生成，请切到「① 下单票」"
+                                   "核对后提交")
 
     with tab_inbox:
         inbox = _call(getattr(mt_q, "Q_INBOX", None), _CONN) \
@@ -2090,8 +2355,41 @@ if _PAGE == PAGES[3]:
                    if _cnt.get("members") is not None
                    else MISSING))
 
-    with st.expander("A 区 · 市场发现与机构证据", expanded=False):
+    # ---- P2 ① 机构动态（核心页首区）：最近净买入 / 净卖出 /
+    # 连续净买入 / 异常 + 当日发现事件表（原 A 区内容）。
+    with st.expander("① 机构动态", expanded=True):
         _asset_notice("pool_work", "formal_pool")
+        _snap4 = _p2_snapshot()
+        if isinstance(_snap4, dict) and _snap4.get("available"):
+            _dyn = _call(term_rs.dynamics_summary,
+                         _snap4.get("results") or []) \
+                if term_rs is not None else {}
+            if isinstance(_dyn, dict):
+                _d1, _d2, _d3, _d4 = st.columns(4)
+                _tb = (_dyn.get("top_net_buy") or [{}])[0]
+                _ts = (_dyn.get("top_net_sell") or [{}])[0]
+                _d1.metric("今日净买入最大",
+                           _p04_money(_tb.get("latest_net"))
+                           if _tb.get("latest_net") is not None
+                           else MISSING)
+                _d2.metric("今日净卖出最大",
+                           _p04_money(_ts.get("latest_net"))
+                           if _ts.get("latest_net") is not None
+                           else MISSING)
+                _d3.metric("连续净买≥2天",
+                           _dyn.get("consecutive_count", 0))
+                _d4.metric("异常",
+                           _dyn.get("anomaly_count", 0))
+                if _dyn.get("top_net_buy"):
+                    st.dataframe(pd.DataFrame([
+                        {"代码": d.get("symbol") or MISSING,
+                         "名称": d.get("name") or MISSING,
+                         "分级": d.get("grade") or MISSING,
+                         "最新一日净买入（元）":
+                             _p04_money(d.get("latest_net")),
+                         "最新日": d.get("latest_date") or MISSING}
+                        for d in _dyn["top_net_buy"]]),
+                        width="stretch")
         disc = _call(getattr(mt_q, "Q_DISCOVERY", None), _CONN) \
             if mt_q is not None else {"available": False}
         disc_rows = []
@@ -2130,11 +2428,15 @@ if _PAGE == PAGES[3]:
                 ("_verify_mark", "验证状态", None),
             ])
             if disc_rows:
-                with st.expander("A 区详情（原始字段：ID / 时间戳 / "
-                                 "证据 JSON 等内部字段）"):
+                with st.expander("① 机构动态详情（原始字段：ID / "
+                                 "时间戳 / 证据 JSON 等内部字段）"):
                     _show_rows(disc_rows)
 
-    with st.expander("B 区 · 观察池筛选与校验", expanded=False):
+    # ---- P2 ② 候选筛选（核心页第二区）：原 B 区观察池筛选
+    # 为底（6 筛选 / 排序 / caption 原样保留），新增 P1 列
+    # （分级/评分/筛选理由/主要风险）与 5 个新增筛选（市场/
+    # 行业/日期/分级/净额/持续天数，行业复用原所属板块筛选）。
+    with st.expander("② 候选筛选", expanded=True):
         _asset_notice("pool_work", "trial_db")
         scr = _call(getattr(mt_q, "Q_SCREEN", None), _CONN) \
             if mt_q is not None else {"available": False}
@@ -2152,6 +2454,15 @@ if _PAGE == PAGES[3]:
                         and _e.get("candidate_id") is not None \
                         and _e.get("inst_net") is not None:
                     _inst_by_cand[_e["candidate_id"]] = _e["inst_net"]
+            # P2：P1 筛选结果按 candidate_id 合并（分级/评分/
+            # 理由/风险/市场/最新净买入/连续净买天数）；筛选
+            # 不可用时字段留缺失，不阻塞观察池展示。
+            _scr4 = _p2_snapshot()
+            _scr_by_id = {}
+            if isinstance(_scr4, dict) and _scr4.get("available"):
+                for _sr in _scr4.get("results") or []:
+                    if isinstance(_sr, dict):
+                        _scr_by_id[_sr.get("candidate_id")] = _sr
             for _r in pool_rows:
                 _r["_inst_latest"] = _inst_by_cand.get(
                     _r.get("candidate_id"))
@@ -2172,6 +2483,24 @@ if _PAGE == PAGES[3]:
                 _r["_inst_total"] = _tf.get("inst_net_total")
                 _r["_last_board"] = _tf.get("last_board_date")
                 _r["_chg"] = None
+                _sr = _scr_by_id.get(_r.get("candidate_id"))
+                if isinstance(_sr, dict):
+                    _lv2 = _sr.get("level2") or {}
+                    _act = _lv2.get("activity") or {}
+                    _con = _lv2.get("consecutive") or {}
+                    _r["_p2_grade"] = _sr.get("grade")
+                    _r["_p2_score"] = _sr.get("total_score")
+                    _r["_p2_reason"] = _sr.get("reason")
+                    _r["_p2_risk"] = _sr.get("risk")
+                    _r["_p2_market"] = _sr.get("market")
+                    _r["_p2_latest_net"] = _act.get("latest_net")
+                    _r["_p2_net_buy_days"] = \
+                        _con.get("net_buy_days")
+                    _r["_p2_grade_label"] = _sr.get("grade") or (
+                        "无法评级" if _sr.get("rating_status")
+                        == "unrateable" else MISSING)
+                else:
+                    _r["_p2_grade_label"] = MISSING
 
             def _p04_filter(label, key, field):
                 opts = sorted({_r.get(field) for _r in pool_rows
@@ -2200,6 +2529,27 @@ if _PAGE == PAGES[3]:
             with _fc6:
                 _f_rev = _p04_filter("备料复核", "b_f_rev",
                                      "_review_label")
+            # P2 新增筛选（第二排）：分级 / 市场 / 行情日期 /
+            # 最新一日净买入下限 / 连续净买天数下限。行业复用
+            # 上排「所属板块」筛选，不重复建控件。
+            _fc7, _fc8, _fc9, _fc10, _fc11 = st.columns(5)
+            with _fc7:
+                _f_grade = _p04_filter("分级（P1）", "b_f_grade",
+                                       "_p2_grade_label")
+            with _fc8:
+                _f_market = _p04_filter("市场", "b_f_market",
+                                        "_p2_market")
+            with _fc9:
+                _f_date = _p04_filter("行情日期", "b_f_date",
+                                      "data_date")
+            with _fc10:
+                _f_min_net = st.number_input(
+                    "最新净买入下限（万元）", min_value=0.0,
+                    value=0.0, step=100.0, key="b_f_min_net")
+            with _fc11:
+                _f_min_days = st.number_input(
+                    "连续净买天数下限（天）", min_value=0,
+                    value=0, step=1, key="b_f_min_days")
             shown = []
             for _r in pool_rows:
                 if _f_type is not None \
@@ -2220,6 +2570,25 @@ if _PAGE == PAGES[3]:
                 if _f_rev is not None \
                         and _r.get("_review_label") not in _f_rev:
                     continue
+                if _f_grade is not None \
+                        and _r.get("_p2_grade_label") not in _f_grade:
+                    continue
+                if _f_market is not None \
+                        and _r.get("_p2_market") not in _f_market:
+                    continue
+                if _f_date is not None \
+                        and _r.get("data_date") not in _f_date:
+                    continue
+                if _f_min_net and _f_min_net > 0 \
+                        and (_r.get("_p2_latest_net") is None
+                             or _r.get("_p2_latest_net")
+                             < _f_min_net * 10000.0):
+                    continue
+                if _f_min_days and _f_min_days > 0 \
+                        and (_r.get("_p2_net_buy_days") is None
+                             or _r.get("_p2_net_buy_days")
+                             < _f_min_days):
+                    continue
                 shown.append(_r)
             shown = _p04_sorted(shown)
             st.caption("筛选后 %d / 共 %d 只｜排序：研究进度 → "
@@ -2235,6 +2604,10 @@ if _PAGE == PAGES[3]:
                      lambda v: MISSING if v is None else str(v)),
                     ("name", "名称",
                      lambda v: MISSING if v is None else str(v)),
+                    ("_p2_grade_label", "分级", None),
+                    ("_p2_score", "评分",
+                     lambda v: MISSING if v is None
+                     else ("%.1f" % v)),
                     ("chain_id", "链", None),
                     ("_type_label", "机会类型", None),
                     ("_inst_latest", "机构净买入·最新发现日（元）",
@@ -2252,6 +2625,8 @@ if _PAGE == PAGES[3]:
                     ("_board_days", "累计上榜天数", None),
                     ("_inst_total", "机构累计净买入（元）", None),
                     ("_last_board", "最近上榜日期", None),
+                    ("_p2_reason", "筛选理由", None),
+                    ("_p2_risk", "主要风险", None),
                 ])), width="stretch")
             elif pool_rows:
                 st.warning("筛选结果为空：候选数据存在（共 %d 个），"
@@ -2268,7 +2643,277 @@ if _PAGE == PAGES[3]:
                           _val(_scr_in, "bars_asof") or MISSING,
                           _val(_scr_in, "events_asof") or MISSING))
 
-    with st.expander("C 区 · 候选对照条与统一草稿出口", expanded=False):
+    # ---- P2 ③ 个股研究（新）：候选档案。候选下拉 + 档案：
+    # 表头（代码/名称/分级/总分/板块/市场）、筛选理由与主要
+    # 风险（P1 输出）、机构变化 / 价格走势 / 行业表现 / 风险
+    # / 证据来源（五维拆解 + 原始机构事件表，评分可追溯到
+    # 原始证据）。01 A 名单「打开个股研究档案」落到这里时
+    # 自动展开并预选该候选。
+    # 注意：04 页顶已把 mt_focus_candidate pop 为 _focus_cand
+    # （并写入链路追踪 t_id），此处直接用 _focus_cand；再读
+    # session_state 必然读空（01 跳转会失效）。
+    _focus = _focus_cand
+    _snap4b = _p2_snapshot()
+    _res4 = []
+    if isinstance(_snap4b, dict) and _snap4b.get("available"):
+        _res4 = [r for r in _snap4b.get("results") or []
+                 if isinstance(r, dict)]
+    _res_by_chain = {}
+    for _r in _res4:
+        if _r.get("candidate_id") is not None:
+            _res_by_chain["MF-%s" % _r.get("candidate_id")] = _r
+    _auto3 = bool(_focus and _focus in _res_by_chain)
+    with st.expander("③ 个股研究", expanded=_auto3):
+        if not _res4:
+            st.write("暂无筛选结果：研究筛选不可用或池为空。")
+        else:
+            _chains3 = list(_res_by_chain.keys())
+
+            def _fmt3(cid):
+                _rr = _res_by_chain.get(cid) or {}
+                _g = _rr.get("grade") or "无法评级"
+                _s = _rr.get("total_score")
+                return "%s %s（%s%s）" % (
+                    _rr.get("symbol") or MISSING,
+                    _rr.get("name") or "",
+                    _g,
+                    (" %.1f" % _s) if _s is not None else "")
+
+            _idx3 = _chains3.index(_focus) if _auto3 else 0
+            _pick3 = st.selectbox("候选", _chains3, index=_idx3,
+                                  format_func=_fmt3,
+                                  key="w_p2_dossier_pick")
+            _r3 = _res_by_chain.get(_pick3) or {}
+            st.markdown("**%s %s** ｜ 分级 %s ｜ 评分 %s ｜ "
+                        "板块 %s ｜ 市场 %s"
+                        % (_r3.get("symbol") or MISSING,
+                           _r3.get("name") or "",
+                           _r3.get("grade") or (
+                               "无法评级" if _r3.get(
+                                   "rating_status") == "unrateable"
+                               else MISSING),
+                           ("%.1f" % _r3.get("total_score"))
+                           if _r3.get("total_score") is not None
+                           else MISSING,
+                           _r3.get("sector") or MISSING,
+                           _r3.get("market") or MISSING))
+            st.write("筛选理由：%s" % (_r3.get("reason") or MISSING))
+            st.write("主要风险：%s" % (_r3.get("risk") or MISSING))
+            _lv2 = _r3.get("level2") or {}
+            _lv3 = _r3.get("level3") or {}
+            _wins = _lv2.get("windows") or {}
+            _win_rows = []
+            for _w in (1, 3, 5, 10):
+                _wd = _wins.get(_w) or _wins.get(str(_w)) or {}
+                _net = _wd.get("net")
+                _cov = _wd.get("coverage_days")
+                _exp = _wd.get("expected_days")
+                _win_rows.append({
+                    "窗口": "最近 %d 个交易日" % _w,
+                    "机构净买入（元）": _p04_money(_net),
+                    "覆盖": ("%s/%s 天" % (_cov, _exp))
+                    if _cov is not None else MISSING,
+                })
+            st.markdown("**机构变化**")
+            st.dataframe(pd.DataFrame(_win_rows),
+                         width="stretch")
+            _con3 = _lv2.get("consecutive") or {}
+            _act3 = _lv2.get("activity") or {}
+            _bsc = _lv2.get("buy_sell_change") or {}
+            _c1, _c2, _c3, _c4 = st.columns(4)
+            _c1.metric("连续净买天数",
+                       _con3.get("net_buy_days")
+                       if _con3.get("net_buy_days") is not None
+                       else MISSING)
+            _c2.metric("连续上榜天数",
+                       _con3.get("appear_days")
+                       if _con3.get("appear_days") is not None
+                       else MISSING)
+            _c3.metric("最新一日净买入",
+                       _p04_money(_act3.get("latest_net")))
+            _c4.metric("买卖变化（近3日-前3日）",
+                       _p04_money(_bsc.get("change")))
+            _trend = _lv3.get("trend") or {}
+            _ind = _lv3.get("industry") or {}
+            st.markdown("**价格走势**")
+            st.dataframe(pd.DataFrame([{
+                "收盘": _trend.get("close")
+                if _trend.get("close") is not None else MISSING,
+                "MA20": _trend.get("ma20")
+                if _trend.get("ma20") is not None else MISSING,
+                "MA60": _trend.get("ma60")
+                if _trend.get("ma60") is not None else MISSING,
+                "20日收益": _trend.get("ret_20d")
+                if _trend.get("ret_20d") is not None else MISSING,
+                "趋势分": _trend.get("score")
+                if _trend.get("score") is not None else MISSING,
+            }]), width="stretch")
+            st.markdown("**行业表现**")
+            st.dataframe(pd.DataFrame([{
+                "板块": _r3.get("sector") or MISSING,
+                "板块中位收益": _ind.get("sector_median_ret")
+                if _ind.get("sector_median_ret") is not None
+                else MISSING,
+                "池中位收益": _ind.get("pool_median_ret")
+                if _ind.get("pool_median_ret") is not None
+                else MISSING,
+                "行业分": _ind.get("score")
+                if _ind.get("score") is not None else MISSING,
+            }]), width="stretch")
+            st.markdown("**风险**")
+            _flags = _lv3.get("risk_flags") or []
+            _contr = _lv3.get("contrary") or []
+            if _flags or _contr:
+                st.write("风险信号：%s" % ("；".join(
+                    str(x) for x in _flags) if _flags else "无"))
+                st.write("反向证据：%s" % ("；".join(
+                    str(x) for x in _contr) if _contr else "无"))
+            else:
+                st.write("无风险信号与反向证据。")
+            st.markdown("**证据来源（评分可追溯）**")
+            _cfg3 = _call(getattr(term_rs, "load_config", None)) \
+                if term_rs is not None else None
+            _wts = {}
+            if isinstance(_cfg3, dict):
+                _wts = _cfg3.get("weights") or {}
+            if not _wts:
+                _wts = {"net_buy_strength": 30,
+                        "persistence": 25,
+                        "trend_relative_strength": 20,
+                        "industry": 15, "data_quality": 10}
+            _dim_rows = []
+            for _dn, _dd in (_r3.get("dimensions") or {}).items():
+                _ev = _dd.get("evidence") if isinstance(_dd, dict) \
+                    else None
+                # evidence 为 dict（窗口/数值明细），进表前须序
+                # 列化为字符串，否则 pyarrow 无法序列化该列。
+                if isinstance(_ev, dict):
+                    try:
+                        _ev = json.dumps(_ev, ensure_ascii=False,
+                                         default=str)
+                    except Exception:  # noqa: BLE001
+                        _ev = str(_ev)
+                elif _ev is None:
+                    _ev = MISSING
+                else:
+                    _ev = str(_ev)
+                _dim_rows.append({
+                    "维度": _dn,
+                    "权重": _wts.get(_dn, MISSING),
+                    "分数": ("%.1f" % _dd.get("score"))
+                    if isinstance(_dd, dict)
+                    and _dd.get("score") is not None else MISSING,
+                    "证据摘要": _ev,
+                })
+            if _dim_rows:
+                st.dataframe(pd.DataFrame(_dim_rows),
+                             width="stretch")
+            _ev_rows = _call(term_rs.inst_daily_rows, _CONN,
+                             _r3.get("symbol"), 10) \
+                if term_rs is not None else []
+            if _ev_rows:
+                st.dataframe(pd.DataFrame([
+                    {"日期": e.get("date") or MISSING,
+                     "机构买入（元）": _p04_money(e.get("inst_buy")),
+                     "机构卖出（元）": _p04_money(e.get("inst_sell")),
+                     "机构净买入（元）": _p04_money(e.get("inst_net")),
+                     "trade_id": e.get("trade_id") or MISSING,
+                     "来源": e.get("source") or MISSING}
+                    for e in _ev_rows]), width="stretch")
+                st.caption("原始机构事件（inst_lhb_daily）——"
+                           "每条评分的证据入口。")
+            else:
+                st.write("原始机构事件：—缺失—")
+
+    # ---- P2 ④ 观察跟踪（新）：加入观察 / 记录判断 / 设置
+    # 复查日期 / 归档。最小可用：观察标记与判断记录落库
+    # （store.research_watch，与既有研究链写同库同路径）；
+    # 判断历史版本化留 P3。
+    with st.expander("④ 观察跟踪", expanded=False):
+        _wconn = _p2_watch_conn()
+        if _wconn is None or term_store is None:
+            st.write("观察跟踪不可用：存储层未就绪。")
+        else:
+            # flash 消息：写操作后 rerun 刷新列表，成功提示经
+            # session_state 跨 rerun 保留一次（否则 rerun 后
+            # 提示即消失）。
+            _flash = st.session_state.pop("w_p2_watch_flash", None)
+            if _flash:
+                st.success(_flash)
+            _watch_rows = term_store.list_watch(_wconn)
+            if _watch_rows:
+                st.dataframe(pd.DataFrame([
+                    {"链": w.get("chain_id") or MISSING,
+                     "代码": w.get("symbol") or MISSING,
+                     "名称": w.get("name") or MISSING,
+                     "分级": w.get("grade") or MISSING,
+                     "评分": ("%.1f" % w.get("total_score"))
+                     if w.get("total_score") is not None
+                     else MISSING,
+                     "状态": w.get("status") or MISSING,
+                     "判断": w.get("judgment") or MISSING,
+                     "复查日期": w.get("review_date") or MISSING,
+                     "更新时间": w.get("updated_at") or MISSING}
+                    for w in _watch_rows]), width="stretch")
+            else:
+                st.write("观察清单为空。")
+            st.markdown("**加入观察**")
+            if _res4:
+                _w_chains = list(_res_by_chain.keys())
+
+                def _fmtw(cid):
+                    _rr = _res_by_chain.get(cid) or {}
+                    _g = _rr.get("grade") or "无法评级"
+                    return "%s %s（%s）" % (
+                        _rr.get("symbol") or MISSING,
+                        _rr.get("name") or "", _g)
+
+                _w_pick = st.selectbox("候选", _w_chains,
+                                       format_func=_fmtw,
+                                       key="w_p2_watch_pick")
+                _w_judg = st.text_input("判断", key="w_p2_watch_judg")
+                _w_rev = st.text_input("复查日期（YYYY-MM-DD）",
+                                       key="w_p2_watch_rev")
+                if st.button("加入观察", key="w_p2_watch_add"):
+                    _wr = _res_by_chain.get(_w_pick) or {}
+                    term_store.add_watch(
+                        _wconn, _w_pick,
+                        candidate_id=_wr.get("candidate_id"),
+                        symbol=_wr.get("symbol"),
+                        name=_wr.get("name"),
+                        grade=_wr.get("grade"),
+                        total_score=_wr.get("total_score"),
+                        judgment=_w_judg or None,
+                        review_date=_w_rev or None)
+                    st.session_state["w_p2_watch_flash"] = \
+                        "已加入观察：%s" % _w_pick
+                    st.rerun()
+            st.markdown("**记录判断 / 设置复查日期 / 归档**")
+            if _watch_rows:
+                _item_ids = [w.get("chain_id") for w in _watch_rows
+                             if w.get("chain_id")]
+                _item = st.selectbox("观察项", _item_ids,
+                                     key="w_p2_watch_item")
+                _u_judg = st.text_input("判断",
+                                        key="w_p2_watch_upd_judg")
+                _u_rev = st.text_input("复查日期（YYYY-MM-DD）",
+                                       key="w_p2_watch_upd_rev")
+                if st.button("更新观察", key="w_p2_watch_upd"):
+                    term_store.update_watch(
+                        _wconn, _item,
+                        judgment=_u_judg or None,
+                        review_date=_u_rev or None)
+                    st.session_state["w_p2_watch_flash"] = \
+                        "已更新观察：%s" % _item
+                    st.rerun()
+                if st.button("归档所选观察",
+                             key="w_p2_watch_arch"):
+                    term_store.archive_watch(_wconn, _item)
+                    st.session_state["w_p2_watch_flash"] = \
+                        "已归档：%s" % _item
+                    st.rerun()
+
+    with st.expander("复核记录与候选对照", expanded=False):
         res = _call(getattr(mt_q, "Q_RESEARCH", None), _CONN) \
             if mt_q is not None else {"available": False}
         review_rows = []

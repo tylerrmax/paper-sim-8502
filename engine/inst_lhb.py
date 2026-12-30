@@ -32,6 +32,10 @@
     都不得标确定。序列头部（最新侧）的失败/未登记日按既有
     口径跳过、以最近成功日为起点，缺失日期仍如实记录。
 - 原始记录全量落 inst_lhb_raw（买卖两侧席位明细），聚合可复算。
+- 来源与规则版本落字（P0 2026-12-30）：三张表每行带 source
+  （注册来源 inst_lhb_live，上游为东方财富数据中心）与
+  rule_version（聚合规则 mf-inst-agg-1.0）；历史行保持 NULL
+  （当时未记录，不补造），新行写入时填值。
 - 数据字典（2026-10-31 专项整改 P2-08）：inst_lhb_daily.name
   仅为展示字段（来自当日龙虎榜汇总的名称映射），不参与金额
   计算、净买判断或任何评分；inst_lhb_raw 本身不含名称字段，
@@ -55,6 +59,16 @@ from datetime import datetime
 
 INST_SEAT = "机构专用"
 _API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+
+# 来源与聚合规则版本（P0 2026-12-30：来源、事件日期、入库时间、
+# 规则版本四项落字）。SOURCE_ID 与 source_registry 的
+# inst_lhb_live 一致；AGG_VERSION 为聚合规则版本（1d 优先、
+# 同类取最小 TRADE_ID、无 1d 时取累计并标 window='cum'）。
+# 新行落库时 source/rule_version 随行写入；历史行保持 NULL
+# （当时未记录版本，不补造）。
+SOURCE_ID = "inst_lhb_live"
+SOURCE_PROVIDER = "东方财富数据中心"
+AGG_VERSION = "mf-inst-agg-1.0"
 
 
 def _default_get(url, timeout=25):
@@ -192,6 +206,21 @@ def ensure_inst_tables(con):
     if cols and "reason" not in cols:
         con.execute(
             "ALTER TABLE inst_lhb_fetch_days ADD COLUMN reason TEXT")
+    # P0 2026-12-30：三张表补 source / rule_version 列（来源与
+    # 聚合规则版本落字）。只加可空列，不改动既有行数据；历史
+    # 行保持 NULL（当时未记录版本，不补造），新行写入时填值。
+    for _table in ("inst_lhb_daily", "inst_lhb_raw",
+                   "inst_lhb_fetch_days"):
+        _cols = [r[1] for r in con.execute(
+            "PRAGMA table_info(%s)" % _table)]
+        if not _cols:
+            continue
+        if "source" not in _cols:
+            con.execute(
+                "ALTER TABLE %s ADD COLUMN source TEXT" % _table)
+        if "rule_version" not in _cols:
+            con.execute(
+                "ALTER TABLE %s ADD COLUMN rule_version TEXT" % _table)
 
 
 def store_daily(con, date_str, agg_rows, raw_rows=None, state="normal"):
@@ -207,28 +236,32 @@ def store_daily(con, date_str, agg_rows, raw_rows=None, state="normal"):
         con.execute(
             "INSERT OR REPLACE INTO inst_lhb_daily"
             "(date,symbol,name,inst_buy,inst_sell,inst_net,"
-            "seat_buy_records,seat_sell_records,window,trade_id,fetched_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "seat_buy_records,seat_sell_records,window,trade_id,fetched_at,"
+            "source,rule_version)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (date_str, a["symbol"], a.get("name", ""), a["inst_buy"],
              a["inst_sell"], a["inst_net"], a.get("seat_buy_records"),
              a.get("seat_sell_records"), a.get("window"),
-             a.get("trade_id"), now))
+             a.get("trade_id"), now, SOURCE_ID, AGG_VERSION))
     n_raw = 0
     for seq, r in enumerate(raw_rows or []):
         con.execute(
             "INSERT OR REPLACE INTO inst_lhb_raw"
             "(date,kind,seq,symbol,seat_name,trade_id,explanation,"
-            "buy,sell,net) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "buy,sell,net,source,rule_version)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (date_str, r.get("_kind", ""), seq,
              r.get("SECURITY_CODE", ""), r.get("OPERATEDEPT_NAME", ""),
              str(r.get("TRADE_ID") or ""), r.get("EXPLANATION") or "",
              float(r.get("BUY") or 0), float(r.get("SELL") or 0),
-             float(r.get("NET") or 0)))
+             float(r.get("NET") or 0), SOURCE_ID, AGG_VERSION))
         n_raw += 1
     con.execute(
         "INSERT OR REPLACE INTO inst_lhb_fetch_days"
-        "(date,agg_rows,raw_rows,state,fetched_at) VALUES(?,?,?,?,?)",
-        (date_str, len(agg_rows), n_raw, state, now))
+        "(date,agg_rows,raw_rows,state,fetched_at,source,rule_version)"
+        " VALUES(?,?,?,?,?,?,?)",
+        (date_str, len(agg_rows), n_raw, state, now,
+         SOURCE_ID, AGG_VERSION))
     return len(agg_rows)
 
 
@@ -240,10 +273,12 @@ def record_fetch_failure(con, date_str, reason=""):
     ensure_inst_tables(con)
     con.execute(
         "INSERT OR IGNORE INTO inst_lhb_fetch_days"
-        "(date,agg_rows,raw_rows,state,fetched_at,reason)"
-        " VALUES(?,?,?,?,?,?)",
+        "(date,agg_rows,raw_rows,state,fetched_at,reason,"
+        "source,rule_version)"
+        " VALUES(?,?,?,?,?,?,?,?)",
         (date_str, 0, 0, "failed",
-         datetime.now().strftime("%Y-%m-%d %H:%M:%S"), reason or ""))
+         datetime.now().strftime("%Y-%m-%d %H:%M:%S"), reason or "",
+         SOURCE_ID, AGG_VERSION))
     # 已是失败日时刷新失败原因；成功日不被失败记录降级（上行
     # INSERT OR IGNORE 已保证），此处 UPDATE 只命中 failed 行。
     con.execute(
